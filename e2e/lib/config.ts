@@ -73,6 +73,18 @@ export function loadProviderConfig() {
       ? ['GCP_SA_ID (app service account to create a key for in the console) or GCP_SA_KEY_FILE']
       : []),
   ];
+  // GCP_SA_KEY_FILE must be a file path; an account ID there is a common mix-up with GCP_SA_ID.
+  const keyFile = expandHome(val('GCP_SA_KEY_FILE'));
+  if (provider === 'gke' && keyFile && !fs.existsSync(keyFile)) {
+    const looksLikeAccount = !keyFile.includes('/') && !/\.(json|b64)$/i.test(keyFile);
+    throw new Error(
+      looksLikeAccount
+        ? `GCP_SA_KEY_FILE=${keyFile} looks like a service account, not a key file.\n` +
+            `Put the account in GCP_SA_ID=${keyFile} and leave GCP_SA_KEY_FILE empty ` +
+            '(the key is then created in the Cloud Console).'
+        : `GCP_SA_KEY_FILE not found: ${keyFile}. Fix the path, or leave it empty and set GCP_SA_ID.`,
+    );
+  }
   if (missing.length) {
     throw new Error(
       `Missing in e2e/.env for DEPLOY_PROVIDER=${provider}:\n  ${missing.join('\n  ')}\n` +
