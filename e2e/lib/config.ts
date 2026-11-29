@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { GCP_KEY_CHOICE_FILE } from './paths';
 
 /**
  * Settings for the deploy tests (tests/deploy-app.spec.ts).
@@ -46,7 +47,8 @@ const PREFIX: Record<Provider, string> = { gke: 'GKE', eks: 'EKS', aks: 'AKS', d
 
 /** Which variables each cloud needs. `required`: must have a value; `present`: must be in .env but may be empty. */
 const NEEDS: Record<Provider, { required: string[]; present: string[] }> = {
-  gke: { required: ['GCP_PROJECT_ID', 'GCP_CLUSTER_ZONE', 'GCP_SA_KEY_FILE'], present: [] },
+  // Key: GCP_SA_ID (key created in the console) and/or GCP_SA_KEY_FILE (fallback) - checked below.
+  gke: { required: ['GCP_PROJECT_ID', 'GCP_CLUSTER_ZONE'], present: [] },
   eks: { required: ['AWS_REGION', 'EKS_BUILD_IMAGES'], present: ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'] },
   aks: {
     required: ['AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AKS_DNS_LABEL', 'AKS_BUILD_IMAGES'],
@@ -67,6 +69,9 @@ export function loadProviderConfig() {
     ...['GITHUB_REPO', 'IMAGE_TAG', `${P}_WORKFLOW_FILE`, clusterVar, ...NEEDS[provider].required].filter((n) => !val(n)),
     // The domain may be empty (= serve on <ip>.sslip.io), but it must be stated.
     ...[`${P}_DOMAIN`, ...NEEDS[provider].present].filter((n) => !isSet(n)),
+    ...(provider === 'gke' && !val('GCP_SA_ID') && !val('GCP_SA_KEY_FILE')
+      ? ['GCP_SA_ID (app service account to create a key for in the console) or GCP_SA_KEY_FILE']
+      : []),
   ];
   if (missing.length) {
     throw new Error(
@@ -87,10 +92,30 @@ export function loadProviderConfig() {
   };
 }
 
-/** Single-line base64 GCP key: GCP_SA_KEY_FILE may point at the key JSON or at its .b64 copy. */
+/** App service account for GKE deploys: GCP_SA_ID may be the account ID or the full email. */
+export function gcpSaEmail(): string {
+  const id = val('GCP_SA_ID');
+  if (!id) return '';
+  return id.includes('@') ? id : `${id}@${val('GCP_PROJECT_ID')}.iam.gserviceaccount.com`;
+}
+
+/** True when the gcp-key step should look for the app SA in the console and use its key. */
+export const consoleKeyWanted = () => provider === 'gke' && !!val('GCP_SA_ID');
+
+/** Expands a leading ~ to the home folder. */
+export const expandHome = (p: string) => p.replace(/^~(?=\/)/, process.env.HOME ?? '~');
+
+/**
+ * Single-line base64 GCP key for the deploy. Uses the key the gcp-key step picked this run
+ * (created in the console for GCP_SA_ID), else GCP_SA_KEY_FILE. Either file may be the key
+ * JSON or its .b64 copy.
+ */
 function gcpKeyBase64(): string {
-  const file = val('GCP_SA_KEY_FILE').replace(/^~(?=\/)/, process.env.HOME ?? '~');
-  if (!fs.existsSync(file)) throw new Error(`GCP_SA_KEY_FILE not found: ${file}`);
+  const chosen = consoleKeyWanted() && fs.existsSync(GCP_KEY_CHOICE_FILE) ? fs.readFileSync(GCP_KEY_CHOICE_FILE, 'utf8').trim() : '';
+  const file = chosen || expandHome(val('GCP_SA_KEY_FILE'));
+  if (!file) throw new Error('No GCP key: the console step found no key for GCP_SA_ID and GCP_SA_KEY_FILE is empty.');
+  if (!fs.existsSync(file)) throw new Error(`GCP key file not found: ${file}`);
+  console.log(`GCP key: ${file}`);
   const raw = fs.readFileSync(file, 'utf8').trim();
   const b64 = raw.startsWith('{') ? Buffer.from(raw).toString('base64') : raw.replace(/\s+/g, '');
   const key = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));

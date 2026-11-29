@@ -2,7 +2,7 @@ import { defineConfig, devices, type PlaywrightTestProject } from '@playwright/t
 import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
-import { DEPLOYED_URL_FILE, GITHUB_AUTH_FILE } from './lib/paths';
+import { DEPLOYED_URL_FILE, GCP_AUTH_FILE, GITHUB_AUTH_FILE } from './lib/paths';
 
 dotenv.config({ path: path.join(__dirname, '.env') });
 
@@ -39,23 +39,48 @@ const appProjects: PlaywrightTestProject[] = Object.entries(targets).map(([name,
 }));
 
 // ---------------------------------------------------------------------------------------------
-// Deploy (DEPLOY=1, `npm run deploy`): sign in to GitHub by hand -> run the deploy workflow for
-// DEPLOY_PROVIDER -> run the app checks against the URL that deploy reported.
+// Deploy (DEPLOY=1, `npm run deploy`):
+//   setup   - sign in to GitHub (and, for GKE with GCP_SA_ID, Google Cloud) by hand
+//   gcp-key - GKE + GCP_SA_ID only: get the app SA key from the Cloud Console
+//   deploy  - run the deploy workflow for DEPLOY_PROVIDER
+//   app     - run the app checks against the URL that deploy reported
 // The "app" project reads that URL when its worker starts, i.e. after the deploy test wrote it.
 // ---------------------------------------------------------------------------------------------
 const deployedUrl = () => (fs.existsSync(DEPLOYED_URL_FILE) ? fs.readFileSync(DEPLOYED_URL_FILE, 'utf8').trim() : '');
+const consoleKey =
+  (process.env.DEPLOY_PROVIDER ?? '').trim().toLowerCase() === 'gke' && !!(process.env.GCP_SA_ID ?? '').trim();
+
+// Google sign-in rejects Playwright's bundled Chromium ("This browser may not be secure"),
+// so the sign-in and Console steps use the installed Google Chrome.
+const realChrome = {
+  channel: 'chrome',
+  launchOptions: {
+    args: ['--disable-blink-features=AutomationControlled'],
+    ignoreDefaultArgs: ['--enable-automation'],
+  },
+};
 
 const deployProjects: PlaywrightTestProject[] = [
   {
     name: 'setup',
     testMatch: /auth\.setup\.ts/,
-    // Signing in to GitHub is done by hand, so this project always runs headed.
-    use: { headless: false, channel: 'chrome' },
+    // Signing in is done by hand, so this project always runs headed.
+    use: { ...realChrome, headless: false },
   },
+  ...(consoleKey
+    ? [
+        {
+          name: 'gcp-key',
+          testMatch: /gcp-sa-key\.spec\.ts/,
+          dependencies: ['setup'],
+          use: { ...realChrome, storageState: GCP_AUTH_FILE, acceptDownloads: true },
+        },
+      ]
+    : []),
   {
     name: 'deploy',
     testMatch: /deploy-app\.spec\.ts/,
-    dependencies: ['setup'],
+    dependencies: [consoleKey ? 'gcp-key' : 'setup'],
     use: { storageState: GITHUB_AUTH_FILE },
   },
   // App checks after a deploy (skipped for uninstall, and for tls_mode=none: they test HTTPS).

@@ -7,5 +7,8 @@ playwright-report/
 .env.*
 !.env.example
 
-# GitHub session cookies and the last deployed URL - never commit
+# GitHub / Google session cookies and the last deployed URL - never commit
 .auth/
+
+# Service account keys created in the Cloud Console - never commit
+.secrets/
