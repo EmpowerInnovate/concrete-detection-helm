@@ -1,31 +1,42 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { CLOUD_OF, ENV_FILE, PROVIDERS, cloudEnvFile, currentProvider, loadEnv, type Provider } from './env';
+import { applyInfra } from './infra';
 import { GCP_KEY_CHOICE_FILE } from './paths';
 
 /**
- * Settings for the deploy tests (tests/deploy-app.spec.ts).
+ * Settings for the deploy tests (tests/deploy-app.spec.ts, tests/gcp-sa-key.spec.ts).
  *
- * Every deployment value (cluster name, project, zone, region, domain, workflow file, ...) comes
- * from e2e/.env - nothing about a specific cluster is hard-coded here. Copy .env.example and fill
- * in the block for your cloud. Missing values are reported all at once before anything runs.
+ * Every deployment value comes from the settings files (see lib/env.ts): .env for shared values,
+ * .env.<cloud> for the cloud you deploy to - nothing cluster-specific is hard-coded here.
+ * With INFRA_E2E_DIR set, empty cluster/credential values are taken from the infra repo
+ * (lib/infra.ts). Missing values are reported all at once before anything runs.
  *
- * No passwords: you sign in to GitHub by hand. Credentials the workflows need (GCP key, DO token,
- * ...) come from .env or files on your machine and are never printed.
+ * No passwords: you sign in to GitHub (and Google Cloud) by hand. Credentials are never printed.
  */
 
-export type Provider = 'gke' | 'eks' | 'aks' | 'do';
-const PROVIDERS: Provider[] = ['gke', 'eks', 'aks', 'do'];
+export type { Provider };
 
-/** Value of an env var; '' when unset. */
+loadEnv();
+
 const val = (name: string) => (process.env[name] ?? '').trim();
-/** True when the variable is present in .env / the shell, even if empty. */
 const isSet = (name: string) => process.env[name] !== undefined;
-
-// Tuning knobs keep a default; they don't describe a cluster.
 const knob = (name: string, fallback: string) => val(name) || fallback;
 
-const provider = val('DEPLOY_PROVIDER').toLowerCase() as Provider;
+const provider = currentProvider();
 const action = knob('DEPLOY_ACTION', 'deploy');
+
+// Fill empty values from the infra repo now, so every step of this run sees the same values.
+// An error (e.g. no key there yet) is reported by the step that needs the values, not at import.
+let infraLog: string[] = [];
+let infraError: Error | null = null;
+if (process.env.DEPLOY === '1' && provider) {
+  try {
+    infraLog = applyInfra(provider);
+  } catch (e) {
+    infraError = e as Error;
+  }
+}
 
 export const deployCfg = {
   /** Set by `npm run deploy*`; without it only the normal app checks run. */
@@ -38,41 +49,41 @@ export const deployCfg = {
   timeoutMs: Number(knob('DEPLOY_TIMEOUT_MIN', '40')) * 60_000,
   /** How long to wait for the app to answer after the run succeeded. */
   appWaitMs: Number(knob('APP_WAIT_MIN', '10')) * 60_000,
-  /** Repo shown in messages before the full config is validated. */
   repo: val('GITHUB_REPO'),
 };
 
-/** Per-cloud variable names. `<P>_CLUSTER_NAME` falls back to CLUSTER_NAME (same name as the infra repo). */
-const PREFIX: Record<Provider, string> = { gke: 'GKE', eks: 'EKS', aks: 'AKS', do: 'DO' };
+/** Cluster-name variable per cloud - the same names the infra repo uses. */
+const CLUSTER_VAR: Record<Provider, string> = { gke: 'CLUSTER_NAME', eks: 'AWS_CLUSTER_NAME', aks: 'AZ_CLUSTER_NAME', do: 'DO_CLUSTER_NAME' };
 
-/** Which variables each cloud needs. `required`: must have a value; `present`: must be in .env but may be empty. */
+/** Per cloud: `required` must have a value; `present` must be in the file but may be empty. */
 const NEEDS: Record<Provider, { required: string[]; present: string[] }> = {
-  // Key: GCP_SA_ID (key created in the console) and/or GCP_SA_KEY_FILE (fallback) - checked below.
+  // Key: GCP_SA_ID (key created in the console) and/or GCP_SA_KEY_FILE - checked below.
   gke: { required: ['GCP_PROJECT_ID', 'GCP_CLUSTER_ZONE'], present: [] },
-  eks: { required: ['AWS_REGION', 'EKS_BUILD_IMAGES'], present: ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'] },
+  eks: { required: ['AWS_REGION', 'BUILD_IMAGES'], present: ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'] },
   aks: {
-    required: ['AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AKS_DNS_LABEL', 'AKS_BUILD_IMAGES'],
-    present: ['AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AKS_RESOURCE_GROUP'],
+    required: ['AZ_SUBSCRIPTION_ID', 'AZ_TENANT_ID', 'AZ_DNS_LABEL', 'BUILD_IMAGES'],
+    present: ['AZ_CLIENT_ID', 'AZ_CLIENT_SECRET', 'AZ_RESOURCE_GROUP'],
   },
   do: { required: ['DO_TOKEN'], present: [] },
 };
 
-/** Validates .env for the chosen cloud and returns the resolved settings. */
-export function loadProviderConfig() {
-  if (!PROVIDERS.includes(provider)) {
-    throw new Error(`Set DEPLOY_PROVIDER in e2e/.env to the cloud whose cluster you created: ${PROVIDERS.join(' | ')}`);
-  }
-  const P = PREFIX[provider];
-  const clusterVar = isSet(`${P}_CLUSTER_NAME`) && val(`${P}_CLUSTER_NAME`) ? `${P}_CLUSTER_NAME` : 'CLUSTER_NAME';
+export const expandHome = (p: string) => p.replace(/^~(?=$|\/)/, process.env.HOME ?? '~');
 
-  const missing = [
-    ...['GITHUB_REPO', 'IMAGE_TAG', `${P}_WORKFLOW_FILE`, clusterVar, ...NEEDS[provider].required].filter((n) => !val(n)),
-    // The domain may be empty (= serve on <ip>.sslip.io), but it must be stated.
-    ...[`${P}_DOMAIN`, ...NEEDS[provider].present].filter((n) => !isSet(n)),
-    ...(provider === 'gke' && !val('GCP_SA_ID') && !val('GCP_SA_KEY_FILE')
-      ? ['GCP_SA_ID (app service account to create a key for in the console) or GCP_SA_KEY_FILE']
-      : []),
-  ];
+/** Validates the settings for this run's cloud and returns them. */
+export function loadProviderConfig() {
+  if (!provider) {
+    throw new Error(
+      `No cloud chosen: use npm run deploy:gke | deploy:eks | deploy:aks | deploy:do, or set DEPLOY_PROVIDER=${PROVIDERS.join('|')} in ${path.basename(ENV_FILE)}.`,
+    );
+  }
+  if (infraError) throw infraError;
+  if (infraLog.length) console.log(infraLog.join('\n'));
+
+  const cloudFile = path.basename(cloudEnvFile(provider));
+  if (!fs.existsSync(cloudEnvFile(provider))) {
+    throw new Error(`${cloudFile} not found. Create it with:  cp .env.${CLOUD_OF[provider]}.example ${cloudFile}  (then edit it)`);
+  }
+
   // GCP_SA_KEY_FILE must be a file path; an account ID there is a common mix-up with GCP_SA_ID.
   const keyFile = expandHome(val('GCP_SA_KEY_FILE'));
   if (provider === 'gke' && keyFile && !fs.existsSync(keyFile)) {
@@ -80,24 +91,34 @@ export function loadProviderConfig() {
     throw new Error(
       looksLikeAccount
         ? `GCP_SA_KEY_FILE=${keyFile} looks like a service account, not a key file.\n` +
-            `Put the account in GCP_SA_ID=${keyFile} and leave GCP_SA_KEY_FILE empty ` +
-            '(the key is then created in the Cloud Console).'
-        : `GCP_SA_KEY_FILE not found: ${keyFile}. Fix the path, or leave it empty and set GCP_SA_ID.`,
+            `Put the account in GCP_SA_ID=${keyFile} and leave GCP_SA_KEY_FILE empty (the key is then created in the Cloud Console).`
+        : `GCP_SA_KEY_FILE not found: ${keyFile}. Fix the path, or leave it empty and set GCP_SA_ID (or INFRA_E2E_DIR).`,
     );
   }
+
+  const missing = [
+    ...['GITHUB_REPO', 'IMAGE_TAG'].filter((n) => !val(n)).map((n) => `${n}  (${path.basename(ENV_FILE)})`),
+    ...['DEPLOY_WORKFLOW_FILE', CLUSTER_VAR[provider], ...NEEDS[provider].required].filter((n) => !val(n)).map((n) => `${n}  (${cloudFile})`),
+    // The domain may be empty (= serve on <ip>.sslip.io), but it must be stated.
+    ...['DOMAIN', ...NEEDS[provider].present].filter((n) => !isSet(n)).map((n) => `${n}  (${cloudFile}, may be empty)`),
+    ...(provider === 'gke' && !val('GCP_SA_ID') && !val('GCP_SA_KEY_FILE')
+      ? [`GCP_SA_ID or GCP_SA_KEY_FILE, or INFRA_E2E_DIR in ${path.basename(ENV_FILE)}  (${cloudFile})`]
+      : []),
+  ];
   if (missing.length) {
     throw new Error(
-      `Missing in e2e/.env for DEPLOY_PROVIDER=${provider}:\n  ${missing.join('\n  ')}\n` +
-        'Copy the matching block from .env.example and fill it in.',
+      `Missing settings for ${provider}:\n  ${missing.join('\n  ')}\n` +
+        `Copy the matching lines from .env.example / .env.${CLOUD_OF[provider]}.example and fill them in` +
+        ' (or set INFRA_E2E_DIR to take cluster values and credentials from the infra repo).',
     );
   }
 
   return {
     provider,
     repo: val('GITHUB_REPO'),
-    workflowFile: val(`${P}_WORKFLOW_FILE`),
-    clusterName: val(clusterVar),
-    domain: val(`${P}_DOMAIN`),
+    workflowFile: val('DEPLOY_WORKFLOW_FILE'),
+    clusterName: val(CLUSTER_VAR[provider]),
+    domain: val('DOMAIN'),
     imageTag: val('IMAGE_TAG'),
     /** Only eks and aks have an action input (deploy | uninstall). */
     hasAction: provider === 'eks' || provider === 'aks',
@@ -114,13 +135,10 @@ export function gcpSaEmail(): string {
 /** True when the gcp-key step should look for the app SA in the console and use its key. */
 export const consoleKeyWanted = () => provider === 'gke' && !!val('GCP_SA_ID');
 
-/** Expands a leading ~ to the home folder. */
-export const expandHome = (p: string) => p.replace(/^~(?=\/)/, process.env.HOME ?? '~');
-
 /**
  * Single-line base64 GCP key for the deploy. Uses the key the gcp-key step picked this run
- * (created in the console for GCP_SA_ID), else GCP_SA_KEY_FILE. Either file may be the key
- * JSON or its .b64 copy.
+ * (created in the console for GCP_SA_ID), else GCP_SA_KEY_FILE (set by you or by the infra link).
+ * Either file may be the key JSON or its .b64 copy.
  */
 function gcpKeyBase64(): string {
   const chosen = consoleKeyWanted() && fs.existsSync(GCP_KEY_CHOICE_FILE) ? fs.readFileSync(GCP_KEY_CHOICE_FILE, 'utf8').trim() : '';
@@ -135,6 +153,7 @@ function gcpKeyBase64(): string {
   if (key.project_id && key.project_id !== val('GCP_PROJECT_ID')) {
     console.warn(`Note: the key belongs to project ${key.project_id}, GCP_PROJECT_ID is ${val('GCP_PROJECT_ID')}.`);
   }
+  console.log(`Deploying as ${key.client_email}`);
   return b64;
 }
 
@@ -166,7 +185,7 @@ export function workflowInputs(c: ReturnType<typeof loadProviderConfig>): { inpu
           aws_secret_access_key: val('AWS_SECRET_ACCESS_KEY'),
           aws_region: val('AWS_REGION'),
           eks_cluster_name: c.clusterName,
-          build_images: val('EKS_BUILD_IMAGES'),
+          build_images: val('BUILD_IMAGES'),
           ...common,
         },
         secret: ['aws_access_key_id', 'aws_secret_access_key'],
@@ -175,15 +194,15 @@ export function workflowInputs(c: ReturnType<typeof loadProviderConfig>): { inpu
       return {
         inputs: {
           action,
-          azure_subscription_id: val('AZURE_SUBSCRIPTION_ID'),
-          azure_tenant_id: val('AZURE_TENANT_ID'),
+          azure_subscription_id: val('AZ_SUBSCRIPTION_ID'),
+          azure_tenant_id: val('AZ_TENANT_ID'),
           // Empty = the workflow uses the repository secrets AZURE_CLIENT_ID / AZURE_CLIENT_SECRET.
-          azure_client_id: val('AZURE_CLIENT_ID'),
-          azure_client_secret: val('AZURE_CLIENT_SECRET'),
+          azure_client_id: val('AZ_CLIENT_ID'),
+          azure_client_secret: val('AZ_CLIENT_SECRET'),
           aks_cluster_name: c.clusterName,
-          aks_resource_group: val('AKS_RESOURCE_GROUP'),
-          build_images: val('AKS_BUILD_IMAGES'),
-          dns_label: val('AKS_DNS_LABEL'),
+          aks_resource_group: val('AZ_RESOURCE_GROUP'),
+          build_images: val('BUILD_IMAGES'),
+          dns_label: val('AZ_DNS_LABEL'),
           ...common,
         },
         secret: ['azure_client_secret'],

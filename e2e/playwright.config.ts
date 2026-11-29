@@ -1,35 +1,39 @@
 import { defineConfig, devices, type PlaywrightTestProject } from '@playwright/test';
 import fs from 'node:fs';
-import path from 'node:path';
-import dotenv from 'dotenv';
+import { CLOUD_OF, currentProvider, loadEnv, readCloud, type Provider } from './lib/env';
 import { DEPLOYED_URL_FILE, GCP_AUTH_FILE, GITHUB_AUTH_FILE } from './lib/paths';
 
-dotenv.config({ path: path.join(__dirname, '.env') });
+// Shared .env + this run's cloud file (.env.gcp / .env.aws / .env.azure / .env.do), see lib/env.ts.
+loadEnv();
 
 const deploying = process.env.DEPLOY === '1';
 const tlsMode = (process.env.TLS_MODE ?? 'letsencrypt').trim();
 
 // ---------------------------------------------------------------------------------------------
-// App checks (tests/app.spec.ts) without deploying: one project per cloud, pointed at that
-// cloud's domain from .env (EKS_DOMAIN, AKS_DOMAIN, DO_DOMAIN, GKE_DOMAIN). Clouds without a
-// domain are left out. The fallbacks are for CI, which has no .env.
+// App checks (tests/app.spec.ts) without deploying: one project per cloud, pointed at the DOMAIN
+// in that cloud's file (.env.gcp, .env.aws, .env.azure, .env.do). Clouds without a domain are left
+// out. The fallbacks are for CI, which has no settings files.
 // BASE_URL overrides them all with a single target (e.g. https://161-35-245-143.sslip.io)
 // and runs it as the "custom" project.
 // ---------------------------------------------------------------------------------------------
-const domainOf = (name: string, ciFallback: string) =>
-  (process.env[name] !== undefined ? process.env[name]! : ciFallback).trim();
+const CI_DOMAINS: Record<Provider, string> = {
+  gke: '',
+  eks: 'crackdetectioneks.online',
+  aks: 'crackdetectionaks.online',
+  do: 'crackdetectiondo.online',
+};
+const domainOf = (p: Provider) => {
+  const file = readCloud(p);
+  return ('DOMAIN' in file ? file.DOMAIN : CI_DOMAINS[p]).trim();
+};
 
 const targets: Record<string, string> = process.env.BASE_URL
   ? { custom: process.env.BASE_URL }
   : Object.fromEntries(
-      [
-        ['gke', domainOf('GKE_DOMAIN', '')],
-        ['eks', domainOf('EKS_DOMAIN', 'crackdetectioneks.online')],
-        ['aks', domainOf('AKS_DOMAIN', 'crackdetectionaks.online')],
-        ['do', domainOf('DO_DOMAIN', 'crackdetectiondo.online')],
-      ]
+      (Object.keys(CLOUD_OF) as Provider[])
+        .map((p) => [p, domainOf(p)] as const)
         .filter(([, domain]) => domain)
-        .map(([name, domain]) => [name, `https://${domain}`]),
+        .map(([p, domain]) => [p, `https://${domain}`]),
     );
 
 const appProjects: PlaywrightTestProject[] = Object.entries(targets).map(([name, baseURL]) => ({
@@ -47,8 +51,7 @@ const appProjects: PlaywrightTestProject[] = Object.entries(targets).map(([name,
 // The "app" project reads that URL when its worker starts, i.e. after the deploy test wrote it.
 // ---------------------------------------------------------------------------------------------
 const deployedUrl = () => (fs.existsSync(DEPLOYED_URL_FILE) ? fs.readFileSync(DEPLOYED_URL_FILE, 'utf8').trim() : '');
-const consoleKey =
-  (process.env.DEPLOY_PROVIDER ?? '').trim().toLowerCase() === 'gke' && !!(process.env.GCP_SA_ID ?? '').trim();
+const consoleKey = currentProvider() === 'gke' && !!(process.env.GCP_SA_ID ?? '').trim();
 
 // Google sign-in rejects Playwright's bundled Chromium ("This browser may not be secure"),
 // so the sign-in and Console steps use the installed Google Chrome.

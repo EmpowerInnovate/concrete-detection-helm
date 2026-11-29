@@ -5,7 +5,7 @@ Everything in this folder runs through `npm run ...`:
 - **Deploy:** starts the GitHub deploy workflow for the cluster you created (GKE, EKS, AKS or DigitalOcean). It follows the run, then checks the live app.
 - **Check:** runs the app checks against an app that's already deployed.
 
-The cluster itself comes from the infra repo. This folder only deploys the app onto it.
+The cluster itself comes from the infra repo (`concrete-detection-infra`). This folder only deploys the app onto it. With the **infra link** (section 4), it takes the cluster name, project, zone, region and credentials straight from that repo's settings and `output/`, so you don't copy anything by hand.
 
 ---
 
@@ -15,8 +15,9 @@ The cluster itself comes from the infra repo. This folder only deploys the app o
 cd e2e
 npm ci                   # install Playwright + dependencies
 npm run browsers         # download the Chromium build Playwright uses
-cp .env.example .env     # then edit .env (see section 4)
-npm run auth             # sign in to GitHub once (a Chrome window opens)
+cp .env.example .env            # shared settings + link to the infra repo (section 4)
+cp .env.gcp.example .env.gcp    # and/or .env.aws, .env.azure, .env.do - one per cloud you deploy to
+npm run auth                    # sign in to GitHub once (a Chrome window opens)
 ```
 
 Requirements: Node.js 20+ and Google Chrome, which is used for the GitHub sign-in.
@@ -65,11 +66,11 @@ GKE and DigitalOcean workflows have no uninstall. To remove the app there, destr
 
 | Command | What it checks |
 | --- | --- |
-| `npm test` | Every cloud with a domain (`*_DOMAIN` from `.env`; EKS, AKS and DO fall back to their default domains) |
-| `npm run test:gke` | `https://$GKE_DOMAIN` |
-| `npm run test:eks` | `https://$EKS_DOMAIN` |
-| `npm run test:aks` | `https://$AKS_DOMAIN` |
-| `npm run test:do` | `https://$DO_DOMAIN` |
+| `npm test` | Every cloud with a `DOMAIN` in its file (`.env.gcp`, `.env.aws`, …; without the files EKS, AKS and DO use their default domains) |
+| `npm run test:gke` | `https://<DOMAIN from .env.gcp>` |
+| `npm run test:eks` | `https://<DOMAIN from .env.aws>` |
+| `npm run test:aks` | `https://<DOMAIN from .env.azure>` |
+| `npm run test:do` | `https://<DOMAIN from .env.do>` |
 | `BASE_URL=https://<host> npm test` | Any other URL, e.g. `https://34-56-78-90.sslip.io` |
 
 ### Other
@@ -93,66 +94,90 @@ GKE and DigitalOcean workflows have no uninstall. To remove the app there, destr
 
 ---
 
-## 4. Settings (`.env`)
+## 4. Settings (`.env` + one file per cloud)
 
-Every deployment value lives in `.env`, and the test code has nothing cluster-specific hard-coded. `.env.example` has a **common** block and one block per cloud. Fill in the common block and the block for your cloud, and keep the cluster name, project, zone and region the same as in the infra repo.
+The layout is the same as the infra repo's `e2e/`, and the cluster and cloud variables have the same names there.
 
-If something is missing, the deploy stops before touching GitHub and lists it:
+| File | Read by | Holds |
+| --- | --- | --- |
+| `.env` | every command | `DEPLOY_PROVIDER`, `GITHUB_REPO`, `IMAGE_TAG`, `TLS_MODE`, `WAIT_FOR_DEPLOY`, `DEPLOY_TIMEOUT_MIN`, `APP_WAIT_MIN`, and the infra link: `INFRA_E2E_DIR`, `INFRA_PROFILE`, `INFRA_GKE_KEY` |
+| `.env.gcp` | `deploy:gke`, `test:gke` | `DEPLOY_WORKFLOW_FILE`, `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE`, `GCP_SA_ID`, `GCP_SA_KEY_FILE`, `DOMAIN` |
+| `.env.aws` | `deploy:eks`, `uninstall:eks`, `test:eks` | `DEPLOY_WORKFLOW_FILE`, `AWS_CLUSTER_NAME`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `BUILD_IMAGES`, `DOMAIN` |
+| `.env.azure` | `deploy:aks`, `uninstall:aks`, `test:aks` | `DEPLOY_WORKFLOW_FILE`, `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET`, `AZ_RESOURCE_GROUP`, `AZ_DNS_LABEL`, `BUILD_IMAGES`, `DOMAIN` |
+| `.env.do` | `deploy:do`, `test:do` | `DEPLOY_WORKFLOW_FILE`, `DO_CLUSTER_NAME`, `DO_TOKEN`, `DOMAIN` |
 
-```
-Missing in e2e/.env for DEPLOY_PROVIDER=gke:
-  GCP_PROJECT_ID
-  GCP_SA_ID (app service account to create a key for in the console) or GCP_SA_KEY_FILE
-```
+How the files combine:
 
-| Block | Variables |
-| --- | --- |
-| Common | `DEPLOY_PROVIDER` (gke / eks / aks / do), `DEPLOY_ACTION`, `GITHUB_REPO`, `CLUSTER_NAME`, `IMAGE_TAG`, `TLS_MODE`, `WAIT_FOR_DEPLOY`, `DEPLOY_TIMEOUT_MIN`, `APP_WAIT_MIN` |
-| GKE | `GKE_WORKFLOW_FILE`, `GCP_PROJECT_ID`, `GCP_CLUSTER_ZONE`, `GCP_SA_ID` and/or `GCP_SA_KEY_FILE`, `GKE_DOMAIN`, optional `GKE_CLUSTER_NAME` |
-| EKS | `EKS_WORKFLOW_FILE`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `EKS_BUILD_IMAGES`, `EKS_DOMAIN`, optional `EKS_CLUSTER_NAME` |
-| AKS | `AKS_WORKFLOW_FILE`, `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AKS_RESOURCE_GROUP`, `AKS_DNS_LABEL`, `AKS_BUILD_IMAGES`, `AKS_DOMAIN`, optional `AKS_CLUSTER_NAME` |
-| DigitalOcean | `DO_WORKFLOW_FILE`, `DO_TOKEN`, `DO_DOMAIN`, optional `DO_CLUSTER_NAME` |
+- **Precedence:** shell or npm command > cloud file > `.env`. A cloud file can override a shared setting (e.g. `TLS_MODE`) for that cloud only.
+- **Missing values:** the deploy stops before touching GitHub and lists every missing value with the file it belongs in:
+  ```
+  Missing settings for gke:
+    GCP_PROJECT_ID  (.env.gcp)
+    GCP_SA_ID or GCP_SA_KEY_FILE, or INFRA_E2E_DIR in .env  (.env.gcp)
+  ```
+- **`DOMAIN`:** empty means `<ip>.sslip.io` (on AKS, `<label>.<region>.cloudapp.azure.com`). Leaving the line out counts as missing.
+- **Credentials:** only ever logged as `(hidden)` or a length. `.env`, `.env.*` (except the `.example` templates), `.auth/` and `.secrets/` are git-ignored. Never commit them.
+- **`DEPLOY` and `PROFILE`:** the npm commands set these. A file that sets either one stops the run.
 
-Details:
+### Link to the infra repo (`INFRA_E2E_DIR`)
 
-- **Cluster name:** `<CLOUD>_CLUSTER_NAME` overrides `CLUSTER_NAME` for that cloud only.
-- **Domain:**
-  - An empty `<CLOUD>_DOMAIN=` serves the app on `<ip>.sslip.io` (on AKS, `<label>.<region>.cloudapp.azure.com`).
-  - Leaving the line out counts as missing.
-- **Credentials:**
-  - They're only ever logged as a length.
-  - GKE gets its key in one of two ways (see below).
-  - On EKS and AKS, the keys can stay empty, and the workflow then uses the repository secrets.
-- **Never commit:** `.env` and `.auth/` are git-ignored. Never commit them.
+Set `INFRA_E2E_DIR` in `.env` to the infra repo's `e2e` folder (it's in `.env.example` already). Then every value you leave **empty** in `.env.<cloud>` is taken from the infra repo, from the cluster that repo created:
+
+| Cloud | From the infra repo's settings | From the infra repo's `output/` |
+| --- | --- | --- |
+| GKE | `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE` | `<account>-key.json.b64` → `GCP_SA_KEY_FILE` |
+| EKS | `AWS_CLUSTER_NAME`, `AWS_REGION` | `aws-credentials.json` → `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (the IAM user that created the cluster) |
+| AKS | `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_RESOURCE_GROUP` (default `<cluster>-rg`) | `azure-credentials.json` → `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET` |
+| DOKS | `DO_CLUSTER_NAME` | `do-credentials.json` → `DO_TOKEN` |
+
+- **Your values win:** a value you set in this repo is never replaced. The run logs where each value came from:
+  ```
+  Infra repo: /home/piyush/.../concrete-detection-infra/e2e
+    GCP_PROJECT_ID = concrete-detection-8   <- infra .env.gcp
+    CLUSTER_NAME: set in this repo's settings (infra value not used)
+    GCP_SA_KEY_FILE = .../output/empowerinnovate-sa-key.json.b64   <- infra output/ (admin account empowerinnovate-sa)
+  ```
+- **`INFRA_PROFILE`:** the `PROFILE` you used in the infra repo. It reads `.env.<profile>.<cloud>` and `output/<profile>/` there.
+- **`INFRA_GKE_KEY`** (GKE only) chooses whose infra key to deploy with:
+  - `admin` (default): the main admin account (`SA_ID`, Owner).
+  - `app`: the target account (`APP_SA_NAME`). Its four roles may not cover DNS, the static IP and cluster RBAC.
+- **Credentials don't exist yet:** create them in the infra repo first (`npm run main-sa`, `aws:credentials`, `az:credentials` or `do:credentials`). The deploy stops and tells you which command to run.
+
+### Profiles (several accounts)
+
+`PROFILE=mahesh npm run deploy:gke` reads `.env.mahesh` + `.env.mahesh.gcp`. That profile's Google sign-in goes in `.auth/mahesh/` and its keys in `.secrets/mahesh/`, while the GitHub sign-in is shared. Create the files with `cp .env.example .env.mahesh && cp .env.gcp.example .env.mahesh.gcp`. To use the matching infra profile, set `INFRA_PROFILE=mahesh` in `.env.mahesh`.
 
 ### GKE: where the service account key comes from
 
-GKE has two ways to get the key, tried in this order:
+GKE gets the key in one of three ways, tried in this order:
 
 1. **`GCP_SA_ID` is set** (the app service account, e.g. `crack-detection-1`, or its full email):
    - The **gcp-key** step signs in to the Cloud Console and opens *IAM & Admin → Service accounts* in `GCP_PROJECT_ID`.
    - **If the account is listed there:** the step opens its *Keys* tab, creates a JSON key (*Add key → Create new key → JSON*) and saves it in `.secrets/` (git-ignored, readable only by you). It also saves a single-line base64 copy, the same as `base64 -w 0 key.json`, and the deploy sends that copy as `gcp_sa_key_base64`.
    - **Key reuse:** on later runs, the saved key is reused as long as the *Keys* tab still shows it as active. Otherwise a new key is created, so keys don't pile up (an account can have at most 10). `GCP_NEW_KEY=1` forces a new key.
    - **If the account isn't listed:** the step falls back to `GCP_SA_KEY_FILE`.
-2. **`GCP_SA_KEY_FILE` only:** the deploy uses that file as it is (`.json` or `.b64`), with no console step.
+2. **`GCP_SA_KEY_FILE`:** the deploy uses that file as it is (`.json` or `.b64`), with no console step.
+3. **Infra link:** with `GCP_SA_KEY_FILE` empty and `INFRA_E2E_DIR` set, the key comes from the infra repo's `output/`, chosen by `INFRA_GKE_KEY`.
 
 If the console says key creation is disabled, the organization policy `iam.disableServiceAccountKeyCreation` is on for the project. Allow it, or use `GCP_SA_KEY_FILE`.
 
-The app service account needs enough rights for the deploy: `roles/container.admin`, `roles/dns.admin` and `roles/compute.networkAdmin` (or Owner).
+The account you deploy with needs enough rights: `roles/container.admin`, `roles/dns.admin` and `roles/compute.networkAdmin` (or Owner). That's why `INFRA_GKE_KEY=admin` is the default.
 
 ### Override any setting for one run
 
-Variables set on the command line win over `.env`:
+Variables set on the command line win over the settings files:
 
 ```bash
 IMAGE_TAG=1.0.7 npm run deploy:gke                  # deploy a specific image tag
-GKE_DOMAIN= npm run deploy:gke                      # serve on <ip>.sslip.io instead of the domain
+DOMAIN= npm run deploy:gke                          # serve on <ip>.sslip.io instead of the domain
 TLS_MODE=letsencrypt-staging npm run deploy:do      # test certificate issuance without rate limits
-EKS_BUILD_IMAGES=false npm run deploy:eks           # deploy IMAGE_TAG instead of building new images
+BUILD_IMAGES=false npm run deploy:eks               # deploy IMAGE_TAG instead of building new images
 WAIT_FOR_DEPLOY=false npm run deploy:aks            # only start the workflow, don't wait or check
 E2E_UPLOAD=1 npm run deploy:gke                     # also upload a test image after the deploy
 GCP_NEW_KEY=1 npm run deploy:gke                    # create a fresh key for GCP_SA_ID in the console
 CLUSTER_NAME=crack-detection-2 npm run deploy:gke   # another cluster
+INFRA_GKE_KEY=app npm run deploy:gke                # deploy with the infra repo's app account key
+PROFILE=mahesh npm run deploy:do                    # another account (.env.mahesh + .env.mahesh.do)
 ```
 
 Settings that affect the app checks:
@@ -165,12 +190,13 @@ Settings that affect the app checks:
 
 ## 5. Typical flows
 
-**First deploy on a cluster the infra repo just created (GKE):**
+**Deploy on the cluster the infra repo just created (any cloud):**
 ```bash
-# in the infra repo: create the service account, its key and the cluster
-# in this folder:
-#   .env: DEPLOY_PROVIDER=gke, GCP_PROJECT_ID, GCP_CLUSTER_ZONE, CLUSTER_NAME, GCP_SA_ID
-npm run deploy:gke
+# infra repo (e2e/): credentials + cluster
+npm run all              # GKE   (or: aws:all | az:all | do:all)
+
+# this folder: .env has INFRA_E2E_DIR; leave the cluster values in .env.<cloud> empty
+npm run deploy:gke       # (or: deploy:eks | deploy:aks | deploy:do)
 npm run report           # if something failed
 ```
 
@@ -184,17 +210,17 @@ npm run deploy:gke       # IMAGE_TAG=auto picks the newest tag
 npm run test:gke
 ```
 
-**Tear down (EKS / AKS):**
+**Tear down:**
 ```bash
-npm run uninstall:eks    # removes the load balancer cleanly
-# then destroy the cluster from the infra repo
+npm run uninstall:eks    # EKS / AKS: remove the app (and its load balancer) first
+# then in the infra repo: npm run cluster:destroy | aws:cluster:destroy | az:cluster:destroy | do:cluster:destroy
 ```
 
 ---
 
 ## 6. Run the app checks in GitHub Actions
 
-Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pick a `target` (`all`, `eks`, `aks` or `do`) or a `base_url`. The HTML report is attached to the run as the `playwright-report` artifact. CI has no `.env`, so it uses the default domains.
+Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pick a `target` (`all`, `eks`, `aks` or `do`) or a `base_url`. The HTML report is attached to the run as the `playwright-report` artifact. CI has no settings files, so it uses the default domains.
 
 ---
 
@@ -202,14 +228,17 @@ Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pic
 
 | Symptom | Fix |
 | --- | --- |
-| `Missing in e2e/.env ...` | Add the listed variables (copy the block from `.env.example`). |
+| `Missing settings for <cloud>: ...` | Add the listed variables to the file named next to each one (copy from its `.example`), or set `INFRA_E2E_DIR` in `.env`. |
+| `.env.<cloud> not found` | `cp .env.<cloud>.example .env.<cloud>` and edit it. |
+| `No key for <account> in .../output` (infra link) | Create the key in the infra repo first (`npm run main-sa`, or `npm run all` for the app account), or set `INFRA_GKE_KEY`. |
+| `.env... sets DEPLOY` / `PROFILE` | Remove that line: the npm commands set it. |
 | `GitHub session expired or missing` | Run `npm run auth` and sign in. |
 | `Service account ... is not visible` | Check `GCP_SA_ID` / `GCP_PROJECT_ID`, and that your Google account can see the account. Or set `GCP_SA_KEY_FILE`. |
 | `Google session expired or missing` | Run `npm run auth` and sign in to Google Cloud. |
 | `GCP key file not found` | Point `GCP_SA_KEY_FILE` at an existing key (`.json` or `.b64`). |
 | Key creation blocked by policy | The org policy `iam.disableServiceAccountKeyCreation` is on. Allow it, or use `GCP_SA_KEY_FILE`. |
-| `Workflow input "..." not found` | The workflow's inputs changed. Check `<CLOUD>_WORKFLOW_FILE` and the input ids in `lib/config.ts`. |
+| `Workflow input "..." not found` | The workflow's inputs changed. Check `DEPLOY_WORKFLOW_FILE` in `.env.<cloud>` and the input ids in `lib/config.ts`. |
 | Deploy run fails | Open the run URL printed in the terminal and read the failing step's log. |
 | App checks fail on HTTPS | The certificate may still be issuing. Rerun with `npm run test:<cloud>` in a few minutes. |
 
-The GitHub page selectors are in `lib/github.ts`, the Cloud Console ones are in `lib/gcp-console.ts`, and the workflow inputs are in `lib/config.ts`.
+The GitHub page selectors are in `lib/github.ts`, the Cloud Console ones in `lib/gcp-console.ts`, the workflow inputs in `lib/config.ts`, the settings files in `lib/env.ts`, and the infra link in `lib/infra.ts`.
