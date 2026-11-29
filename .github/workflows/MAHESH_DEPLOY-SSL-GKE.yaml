@@ -4,7 +4,8 @@ name: Mahesh-GKE-SSL-deploy crack detection
 # Deploys the crack-detection app to a GKE cluster behind an ingress-nginx controller that
 # listens on a reserved regional static IP (concrete-detection-nginx-ip), so the IP survives redeploys.
 # The app is served on https://maheshconcretegallery.online/ by default (the "domain" input).
-# The domain is hosted in the Cloud DNS zone concrete-zone-1; its A record is pointed at the
+# The domain is hosted in the Cloud DNS zone that contains it (created on the first run if missing;
+# its nameservers must then be set at the registrar); its A record is pointed at the
 # static IP before the certificate is requested.
 # Clear the "domain" input to serve on a name built from the IP instead:
 #   <ip-with-dashes>.sslip.io  (sslip.io resolves it to that IP)
@@ -46,7 +47,7 @@ on:
         default: 'auto'
         type: string
       domain:
-        description: "Domain in Cloud DNS zone concrete-zone-1; its A record is pointed at the static IP. Clear it to use <ip>.sslip.io"
+        description: "Domain; its A record (in the Cloud DNS zone that contains it, created if missing) is pointed at the static IP. Clear it to use <ip>.sslip.io"
         required: false
         default: "maheshconcretegallery.online"
         type: string
@@ -71,7 +72,6 @@ jobs:
       DOMAIN: ${{ github.event.inputs.domain }}
       GCP_PROJECT: ${{ github.event.inputs.gcp_project_id }}
       IP_NAME: concrete-detection-nginx-ip
-      DNS_ZONE_NAME: concrete-zone-1
 
     steps:
     - name: Checkout code
@@ -202,49 +202,90 @@ jobs:
         IP: ${{ steps.static_ip.outputs.ip }}
         TTL: 300
       run: |
-        echo "Checking if DNS zone '$DNS_ZONE_NAME' exists..."
-        if ! gcloud dns managed-zones describe "$DNS_ZONE_NAME" --project="$GCP_PROJECT" > /dev/null 2>&1; then
-          echo "DNS zone '$DNS_ZONE_NAME' not found. Creating..."
-          gcloud dns managed-zones create "$DNS_ZONE_NAME" \
-            --project="$GCP_PROJECT" \
-            --description="Managed zone for crack detection" \
-            --dns-name="${DOMAIN}." \
-            --visibility="public"
-          echo "::warning::New Cloud DNS zone created - set these as the nameservers of $DOMAIN at the registrar (Hostinger):"
-          gcloud dns managed-zones describe "$DNS_ZONE_NAME" --project="$GCP_PROJECT" --format="value(nameServers)"
-        fi
+        DOMAIN="${DOMAIN%.}"
+        FQDN_DOT="${DOMAIN}."
 
-        EXISTING=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --project="$GCP_PROJECT" --name="${DOMAIN}." --type=A --format="value(rrdatas[0])")
+        # 1. Use the most specific public Cloud DNS zone that contains the domain
+        #    (e.g. zone "maheshconcretegallery.online." for app.maheshconcretegallery.online).
+        ZONE=""; ZONE_DNS=""
+        while IFS=$'\t' read -r name dns; do
+          [[ -z "$name" ]] && continue
+          if [[ "$FQDN_DOT" == "$dns" || "$FQDN_DOT" == *".$dns" ]] && (( ${#dns} > ${#ZONE_DNS} )); then
+            ZONE="$name"; ZONE_DNS="$dns"
+          fi
+        done < <(gcloud dns managed-zones list --project="$GCP_PROJECT" --filter="visibility=public" --format="value(name,dnsName)")
+
+        # 2. None yet: create a zone for this domain, named after it (concretecrackgallery.in -> concretecrackgallery-in).
+        NEW_ZONE=false
+        if [[ -z "$ZONE" ]]; then
+          ZONE=$(echo "$DOMAIN" | tr 'A-Z.' 'a-z-' | tr -cd 'a-z0-9-' | cut -c1-63)
+          [[ "$ZONE" =~ ^[a-z] ]] || ZONE="z-${ZONE:0:61}"
+          ZONE_DNS="$FQDN_DOT"
+          echo "No Cloud DNS zone contains $DOMAIN - creating zone '$ZONE' for $ZONE_DNS"
+          gcloud dns managed-zones create "$ZONE" \
+            --project="$GCP_PROJECT" \
+            --description="Managed zone for crack detection ($DOMAIN)" \
+            --dns-name="$ZONE_DNS" \
+            --visibility="public"
+          NEW_ZONE=true
+        fi
+        echo "Using Cloud DNS zone '$ZONE' ($ZONE_DNS) for $DOMAIN"
+
+        # 3. Point the A record at the static IP.
+        EXISTING=$(gcloud dns record-sets list --zone="$ZONE" --project="$GCP_PROJECT" --name="$FQDN_DOT" --type=A --format="value(rrdatas[0])")
         if [[ "$EXISTING" == "$IP" ]]; then
           echo "A record already points to $IP."
         else
-          gcloud dns record-sets transaction start --zone="$DNS_ZONE_NAME" --project="$GCP_PROJECT"
+          gcloud dns record-sets transaction start --zone="$ZONE" --project="$GCP_PROJECT"
           if [[ -n "$EXISTING" ]]; then
-            EXISTING_TTL=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --project="$GCP_PROJECT" --name="${DOMAIN}." --type=A --format="value(ttl)")
+            EXISTING_TTL=$(gcloud dns record-sets list --zone="$ZONE" --project="$GCP_PROJECT" --name="$FQDN_DOT" --type=A --format="value(ttl)")
             echo "Removing old record: $EXISTING"
             gcloud dns record-sets transaction remove "$EXISTING" \
-              --name="${DOMAIN}." --ttl="$EXISTING_TTL" --type=A --zone="$DNS_ZONE_NAME" --project="$GCP_PROJECT"
+              --name="$FQDN_DOT" --ttl="$EXISTING_TTL" --type=A --zone="$ZONE" --project="$GCP_PROJECT"
           fi
           echo "Adding new A record: $IP"
           gcloud dns record-sets transaction add "$IP" \
-            --name="${DOMAIN}." --ttl=$TTL --type=A --zone="$DNS_ZONE_NAME" --project="$GCP_PROJECT"
-          gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME" --project="$GCP_PROJECT"
+            --name="$FQDN_DOT" --ttl=$TTL --type=A --zone="$ZONE" --project="$GCP_PROJECT"
+          gcloud dns record-sets transaction execute --zone="$ZONE" --project="$GCP_PROJECT"
         fi
 
-        # Ask the zone's own name server (what Let's Encrypt ends up seeing),
-        # so resolver caches holding an old IP don't matter.
-        NS=$(gcloud dns managed-zones describe "$DNS_ZONE_NAME" --project="$GCP_PROJECT" --format="value(nameServers[0])")
+        # 4. Ask the zone's own name server (what Let's Encrypt ends up seeing),
+        #    so resolver caches holding an old IP don't matter.
+        ZONE_NS=$(gcloud dns managed-zones describe "$ZONE" --project="$GCP_PROJECT" --format="value(nameServers)" | tr ';' '\n' | sed 's/\.$//' | sort)
+        NS=$(echo "$ZONE_NS" | head -n 1)
         for i in {1..30}; do
-          RESOLVED=$(dig +short A "$DOMAIN" @"${NS%.}" | tail -n 1)
+          RESOLVED=$(dig +short A "$DOMAIN" @"$NS" | tail -n 1)
           if [[ "$RESOLVED" == "$IP" ]]; then
-            echo "DNS ready: $DOMAIN -> $IP"
-            exit 0
+            echo "DNS ready on the zone's name server: $DOMAIN -> $IP"
+            break
           fi
           echo "Waiting for $DOMAIN to resolve to $IP on $NS (got '${RESOLVED:-nothing}')... (attempt $i/30)"
           sleep 10
         done
-        echo "::error::$DOMAIN does not resolve to $IP on $NS"
-        exit 1
+        if [[ "$RESOLVED" != "$IP" ]]; then
+          echo "::error::$DOMAIN does not resolve to $IP on $NS"
+          exit 1
+        fi
+
+        # 5. The registrar (Hostinger) must delegate the domain to this zone, or the public
+        #    internet - and Let's Encrypt - never sees the record. Check before requesting a certificate.
+        APEX="${ZONE_DNS%.}"
+        PUBLIC_NS=$(dig +short NS "$APEX" @8.8.8.8 | sed 's/\.$//' | sort)
+        if [[ -z "$(comm -12 <(echo "$ZONE_NS") <(echo "$PUBLIC_NS"))" ]]; then
+          MSG="$APEX is not delegated to Cloud DNS zone '$ZONE' yet. At your registrar (Hostinger), set the nameservers of $APEX to:"
+          if [[ "$TLS_MODE" == letsencrypt* ]]; then
+            echo "::error::$MSG $(echo $ZONE_NS) - then run this workflow again (nameserver changes can take a few hours)."
+          else
+            echo "::warning::$MSG $(echo $ZONE_NS)"
+          fi
+          echo "Nameservers to set:"; echo "$ZONE_NS"
+          echo "Currently delegated to:"; echo "${PUBLIC_NS:-(nothing)}"
+          [[ "$TLS_MODE" == letsencrypt* ]] && exit 1
+        else
+          echo "$APEX is delegated to zone '$ZONE' - public DNS will see the record."
+        fi
+        $NEW_ZONE && echo "::notice::Created Cloud DNS zone '$ZONE' for $APEX."
+        exit 0
 
     - name: Install cert-manager and Let's Encrypt issuers
       if: ${{ startsWith(github.event.inputs.tls_mode, 'letsencrypt') }}
