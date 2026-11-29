@@ -17,7 +17,7 @@ import { DEPLOYED_URL_FILE } from '../lib/paths';
 test.skip(!deployCfg.enabled, 'Deploy runs only with DEPLOY=1 (npm run deploy)');
 
 test(`${deployCfg.action} crack-detection on ${deployCfg.provider || '?'}`, async ({ page, request }) => {
-  test.setTimeout(deployCfg.timeoutMs + deployCfg.appWaitMs + 10 * 60_000);
+  test.setTimeout(deployCfg.timeoutMs + deployCfg.appWaitMs + (deployCfg.manualForm ? deployCfg.manualWaitMs : 0) + 10 * 60_000);
 
   const c = loadProviderConfig();
   if (deployCfg.action !== 'deploy' && !c.hasAction) {
@@ -32,7 +32,10 @@ test(`${deployCfg.action} crack-detection on ${deployCfg.provider || '?'}`, asyn
   await test.step(`Start ${c.workflowFile} in ${c.repo}`, async () => {
     const { inputs, secret } = workflowInputs(c);
     console.log(`Starting ${c.workflowFile}:`);
-    runUrl = await gh.startWorkflow(c.workflowFile, inputs, secret);
+    runUrl = await gh.startWorkflow(c.workflowFile, inputs, secret, {
+      manual: deployCfg.manualForm,
+      manualWaitMs: deployCfg.manualWaitMs,
+    });
     console.log(`Run started: ${runUrl}`);
   });
 

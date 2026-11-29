@@ -50,6 +50,13 @@ export const deployCfg = {
   /** How long to wait for the app to answer after the run succeeded. */
   appWaitMs: Number(knob('APP_WAIT_MIN', '10')) * 60_000,
   repo: val('GITHUB_REPO'),
+  /**
+   * manual (default, as in the infra repo): pre-fill the "Run workflow" form and wait for YOU to check
+   * it and click "Run workflow". auto: fill and submit it by itself.
+   */
+  manualForm: knob('GITHUB_FORM', 'manual').toLowerCase() !== 'auto',
+  /** How long to wait for your "Run workflow" click. */
+  manualWaitMs: Number(knob('GITHUB_FORM_WAIT_MIN', '20')) * 60_000,
 };
 
 /** Cluster-name variable per cloud - the same names the infra repo uses. */

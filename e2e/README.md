@@ -49,7 +49,11 @@ Every deploy command runs these steps in order:
 
 1. **setup:** checks the GitHub sign-in (and the Google Cloud sign-in for GKE with `GCP_SA_ID`), and asks you to sign in if needed.
 2. **gcp-key (GKE only, when `GCP_SA_ID` is set):** looks for the app service account in the Cloud Console and gets its JSON key there, base64-encoded (section 4).
-3. **deploy:** fills in "Run workflow" from `.env` and starts the run, then follows it until it finishes. It reads the app URL from the run summary and waits until the app answers there.
+3. **deploy:** opens the workflow's "Run workflow" form and fills it in from the settings files.
+   - **`GITHUB_FORM=manual`** (default, same as the infra repo): it pre-fills the form, then the terminal shows **"ACTION NEEDED: check the Run workflow form … and click Run workflow"**. Check the values in Chrome and click the button yourself. The secret input is also put on your clipboard, in case GitHub didn't keep it.
+   - **`GITHUB_FORM=auto`:** it submits the form by itself.
+
+   Either way it then follows the run until it finishes, reads the app URL from the run summary, and waits until the app answers there.
 4. **app:** runs all the app checks (section 3) against that URL.
 
 ### Remove the app (cluster stays)
@@ -100,7 +104,7 @@ The layout is the same as the infra repo's `e2e/`, and the cluster and cloud var
 
 | File | Read by | Holds |
 | --- | --- | --- |
-| `.env` | every command | `DEPLOY_PROVIDER`, `GITHUB_REPO`, `IMAGE_TAG`, `TLS_MODE`, `WAIT_FOR_DEPLOY`, `DEPLOY_TIMEOUT_MIN`, `APP_WAIT_MIN`, and the infra link: `INFRA_E2E_DIR`, `INFRA_PROFILE`, `INFRA_GKE_KEY` |
+| `.env` | every command | `HEADLESS`, `DEPLOY_PROVIDER`, `GITHUB_REPO`, `GITHUB_FORM`, `GITHUB_FORM_WAIT_MIN`, `IMAGE_TAG`, `TLS_MODE`, `WAIT_FOR_DEPLOY`, `DEPLOY_TIMEOUT_MIN`, `APP_WAIT_MIN`, and the infra link: `INFRA_E2E_DIR`, `INFRA_PROFILE`, `INFRA_GKE_KEY` |
 | `.env.gcp` | `deploy:gke`, `test:gke` | `DEPLOY_WORKFLOW_FILE`, `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE`, `GCP_SA_ID`, `GCP_SA_KEY_FILE`, `DOMAIN` |
 | `.env.aws` | `deploy:eks`, `uninstall:eks`, `test:eks` | `DEPLOY_WORKFLOW_FILE`, `AWS_CLUSTER_NAME`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `BUILD_IMAGES`, `DOMAIN` |
 | `.env.azure` | `deploy:aks`, `uninstall:aks`, `test:aks` | `DEPLOY_WORKFLOW_FILE`, `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET`, `AZ_RESOURCE_GROUP`, `AZ_DNS_LABEL`, `BUILD_IMAGES`, `DOMAIN` |
@@ -173,6 +177,7 @@ DOMAIN= npm run deploy:gke                          # serve on <ip>.sslip.io ins
 TLS_MODE=letsencrypt-staging npm run deploy:do      # test certificate issuance without rate limits
 BUILD_IMAGES=false npm run deploy:eks               # deploy IMAGE_TAG instead of building new images
 WAIT_FOR_DEPLOY=false npm run deploy:aks            # only start the workflow, don't wait or check
+GITHUB_FORM=auto npm run deploy:do                  # submit the "Run workflow" form without waiting for your click
 E2E_UPLOAD=1 npm run deploy:gke                     # also upload a test image after the deploy
 GCP_NEW_KEY=1 npm run deploy:gke                    # create a fresh key for GCP_SA_ID in the console
 CLUSTER_NAME=crack-detection-2 npm run deploy:gke   # another cluster
@@ -237,6 +242,8 @@ Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pic
 | `Google session expired or missing` | Run `npm run auth` and sign in to Google Cloud. |
 | `GCP key file not found` | Point `GCP_SA_KEY_FILE` at an existing key (`.json` or `.b64`). |
 | Key creation blocked by policy | The org policy `iam.disableServiceAccountKeyCreation` is on. Allow it, or use `GCP_SA_KEY_FILE`. |
+| `<workflow>.yaml: input "..." does not exist` / `not an option` | The workflow file changed. The inputs are checked against `.github/workflows/<file>` before GitHub is opened, so update the input ids in `lib/config.ts`. |
+| `No new run ... was started within the waiting time` | In manual mode, click "Run workflow" in the Chrome form within `GITHUB_FORM_WAIT_MIN`, or use `GITHUB_FORM=auto`. |
 | `Workflow input "..." not found` | The workflow's inputs changed. Check `DEPLOY_WORKFLOW_FILE` in `.env.<cloud>` and the input ids in `lib/config.ts`. |
 | Deploy run fails | Open the run URL printed in the terminal and read the failing step's log. |
 | App checks fail on HTTPS | The certificate may still be issuing. Rerun with `npm run test:<cloud>` in a few minutes. |

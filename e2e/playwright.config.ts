@@ -63,6 +63,11 @@ const realChrome = {
   },
 };
 
+// Visible browser by default (HEADLESS=false, same as the infra repo), so you can watch and act.
+// The manual "Run workflow" form always needs a visible window - you click the button in it.
+const manualForm = (process.env.GITHUB_FORM ?? 'manual').trim().toLowerCase() !== 'auto';
+const headless = (process.env.HEADLESS ?? 'false').trim().toLowerCase() === 'true';
+
 const deployProjects: PlaywrightTestProject[] = [
   {
     name: 'setup',
@@ -76,7 +81,7 @@ const deployProjects: PlaywrightTestProject[] = [
           name: 'gcp-key',
           testMatch: /gcp-sa-key\.spec\.ts/,
           dependencies: ['setup'],
-          use: { ...realChrome, storageState: GCP_AUTH_FILE, acceptDownloads: true },
+          use: { ...realChrome, headless, storageState: GCP_AUTH_FILE, acceptDownloads: true },
         },
       ]
     : []),
@@ -84,7 +89,7 @@ const deployProjects: PlaywrightTestProject[] = [
     name: 'deploy',
     testMatch: /deploy-app\.spec\.ts/,
     dependencies: [consoleKey ? 'gcp-key' : 'setup'],
-    use: { storageState: GITHUB_AUTH_FILE },
+    use: { ...realChrome, headless: headless && !manualForm, storageState: GITHUB_AUTH_FILE },
   },
   // App checks after a deploy (skipped for uninstall, and for tls_mode=none: they test HTTPS).
   ...((process.env.DEPLOY_ACTION ?? 'deploy') === 'deploy' && tlsMode !== 'none'
