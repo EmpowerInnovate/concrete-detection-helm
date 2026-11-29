@@ -10,17 +10,27 @@ const deploying = process.env.DEPLOY === '1';
 const tlsMode = (process.env.TLS_MODE ?? 'letsencrypt').trim();
 
 // ---------------------------------------------------------------------------------------------
-// App checks (tests/app.spec.ts) without deploying: one project per cloud, each pointed at the
-// domain its deploy workflow serves on. BASE_URL overrides them all with a single target
-// (e.g. https://161-35-245-143.sslip.io) and runs it as the "custom" project.
+// App checks (tests/app.spec.ts) without deploying: one project per cloud, pointed at that
+// cloud's domain from .env (EKS_DOMAIN, AKS_DOMAIN, DO_DOMAIN, GKE_DOMAIN). Clouds without a
+// domain are left out. The fallbacks are for CI, which has no .env.
+// BASE_URL overrides them all with a single target (e.g. https://161-35-245-143.sslip.io)
+// and runs it as the "custom" project.
 // ---------------------------------------------------------------------------------------------
+const domainOf = (name: string, ciFallback: string) =>
+  (process.env[name] !== undefined ? process.env[name]! : ciFallback).trim();
+
 const targets: Record<string, string> = process.env.BASE_URL
   ? { custom: process.env.BASE_URL }
-  : {
-      eks: 'https://crackdetectioneks.online',
-      aks: 'https://crackdetectionaks.online',
-      do: 'https://crackdetectiondo.online',
-    };
+  : Object.fromEntries(
+      [
+        ['gke', domainOf('GKE_DOMAIN', '')],
+        ['eks', domainOf('EKS_DOMAIN', 'crackdetectioneks.online')],
+        ['aks', domainOf('AKS_DOMAIN', 'crackdetectionaks.online')],
+        ['do', domainOf('DO_DOMAIN', 'crackdetectiondo.online')],
+      ]
+        .filter(([, domain]) => domain)
+        .map(([name, domain]) => [name, `https://${domain}`]),
+    );
 
 const appProjects: PlaywrightTestProject[] = Object.entries(targets).map(([name, baseURL]) => ({
   name,

@@ -1,93 +1,195 @@
-# Playwright end-to-end tests
+# Playwright: deploy and check the crack-detection app
 
-These tests check the deployed crack-detection app on each cloud's domain:
+Everything in this folder runs through `npm run ...`:
 
-| Project | URL |
+- **Deploy:** starts the GitHub deploy workflow for the cluster you created (GKE, EKS, AKS or DigitalOcean). It follows the run, then checks the live app.
+- **Check:** runs the app checks against an app that's already deployed.
+
+The cluster itself comes from the infra repo. This folder only deploys the app onto it.
+
+---
+
+## 1. One-time setup
+
+```bash
+cd e2e
+npm ci                   # install Playwright + dependencies
+npm run browsers         # download the Chromium build Playwright uses
+cp .env.example .env     # then edit .env (see section 4)
+npm run auth             # sign in to GitHub once (a Chrome window opens)
+```
+
+Requirements: Node.js 20+ and Google Chrome, which is used for the GitHub sign-in.
+
+You never put a GitHub password in a file. `npm run auth` opens Chrome, and you sign in by hand. The session is saved to `.auth/` (git-ignored) and reused. When it expires, any deploy command asks you to sign in again:
+
+```
+========================================================================
+  ACTION NEEDED: sign in to GitHub
+  Sign in in the Chrome window with an account that can run workflows ...
+========================================================================
+```
+
+---
+
+## 2. Commands
+
+### Deploy the app
+
+| Command | What it does |
 | --- | --- |
-| `eks` | https://crackdetectioneks.online |
-| `aks` | https://crackdetectionaks.online |
-| `do`  | https://crackdetectiondo.online |
+| `npm run deploy` | Deploy to the cloud set in `DEPLOY_PROVIDER` in `.env` |
+| `npm run deploy:gke` | Deploy to the **GKE** cluster (`MAHESH_DEPLOY-SSL-GKE.yaml`) |
+| `npm run deploy:eks` | Deploy to the **EKS** cluster (`MAHESH_DEPLOY-EKS.yaml`) |
+| `npm run deploy:aks` | Deploy to the **AKS** cluster (`MAHESH_DEPLOY-AKS.yaml`) |
+| `npm run deploy:do` | Deploy to the **DigitalOcean** cluster (`MAHESH_DEPLOY-SSL-DO.yaml`) |
 
-Each test run covers:
+Every deploy command runs three steps in order:
+
+1. **setup:** checks the GitHub sign-in, and asks you to sign in if needed.
+2. **deploy:** fills in "Run workflow" from `.env` and starts the run, then follows it until it finishes. It reads the app URL from the run summary and waits until the app answers there.
+3. **app:** runs all the app checks (section 3) against that URL.
+
+### Remove the app (cluster stays)
+
+| Command | What it does |
+| --- | --- |
+| `npm run uninstall` | Uninstall from the cloud in `DEPLOY_PROVIDER` |
+| `npm run uninstall:eks` | Remove the app, ingress controller (and its NLB) and cert-manager from **EKS** |
+| `npm run uninstall:aks` | Remove the app, ingress controller and cert-manager from **AKS** |
+
+GKE and DigitalOcean workflows have no uninstall. To remove the app there, destroy the cluster from the infra repo.
+
+### Check an app that's already deployed
+
+| Command | What it checks |
+| --- | --- |
+| `npm test` | Every cloud with a domain (`*_DOMAIN` from `.env`; EKS, AKS and DO fall back to their default domains) |
+| `npm run test:gke` | `https://$GKE_DOMAIN` |
+| `npm run test:eks` | `https://$EKS_DOMAIN` |
+| `npm run test:aks` | `https://$AKS_DOMAIN` |
+| `npm run test:do` | `https://$DO_DOMAIN` |
+| `BASE_URL=https://<host> npm test` | Any other URL, e.g. `https://34-56-78-90.sslip.io` |
+
+### Other
+
+| Command | What it does |
+| --- | --- |
+| `npm run auth` | Sign in to GitHub again (forces a fresh sign-in) |
+| `npm run report` | Open the HTML report of the last run (failures include a trace and a screenshot) |
+| `npm run browsers` | (Re)install the Chromium build Playwright uses |
+| `npm run typecheck` | Type-check the test code |
+
+---
+
+## 3. What the app checks cover
+
 - the HTTPS certificate is trusted and issued for the domain;
 - plain HTTP redirects to HTTPS;
 - the gallery (`/`) loads, and every image on it loads from `/static`;
 - the upload form (`/upload`) is shown;
-- optional: a test image posted to `/uploaded` gets processed and shows up in the gallery.
-
-## Run locally
-
-```bash
-cd e2e
-npm ci
-npx playwright install chromium
-
-npx playwright test                 # all three domains
-npx playwright test --project=do    # one domain
-BASE_URL=https://161-35-245-143.sslip.io npx playwright test   # any other URL
-```
-
-| Variable | Effect |
-| --- | --- |
-| `BASE_URL` | Test only this URL, instead of the three domains |
-| `E2E_UPLOAD=1` | Also run the upload test. The uploaded image stays in the live gallery |
-| `ALLOW_UNTRUSTED_TLS=1` | Accept untrusted certificates, for `letsencrypt-staging` or `mkcert` deployments |
-
-## Run in GitHub Actions
-
-Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pick a `target` (`all`, `eks`, `aks` or `do`). The HTML report is attached to the run as the `playwright-report` artifact.
-
-The HTTPS and redirect checks assume a deploy with `tls_mode=letsencrypt`. Deploys with `tls_mode=none` fail them.
+- optional (`E2E_UPLOAD=1`): a test image posted to `/uploaded` gets processed and shows up in the gallery. The image stays in the live gallery.
 
 ---
 
-# Deploy the app with Playwright
+## 4. Settings (`.env`)
 
-`tests/deploy-app.spec.ts` replaces the manual step **Actions → \<cloud\>-deploy crack detection → Run workflow**, for whichever cluster you created:
+Every deployment value lives in `.env`, and the test code has nothing cluster-specific hard-coded. `.env.example` has a **common** block and one block per cloud. Fill in the common block and the block for your cloud, and keep the cluster name, project, zone and region the same as in the infra repo.
 
-| `DEPLOY_PROVIDER` | Workflow | Default domain |
-| --- | --- | --- |
-| `gke` | `MAHESH_DEPLOY-SSL-GKE.yaml` | maheshconcretegallery.online |
-| `eks` | `MAHESH_DEPLOY-EKS.yaml` | crackdetectioneks.online |
-| `aks` | `MAHESH_DEPLOY-AKS.yaml` | crackdetectionaks.online |
-| `do` | `MAHESH_DEPLOY-SSL-DO.yaml` | crackdetectiondo.online |
+If something is missing, the deploy stops before touching GitHub and lists it:
 
-A deploy run does three things:
-
-1. **setup:** checks the saved GitHub session in `.auth/`. If it's missing or expired, a Chrome window opens and the terminal shows **"ACTION NEEDED: sign in to GitHub"**. Sign in by hand and the run continues by itself. No password is stored anywhere.
-2. **deploy:** fills in "Run workflow" from `.env` and starts it, then follows the run until it succeeds. It reads the app URL from the run summary (this also works for `<ip>.sslip.io`) and waits until the app answers there.
-3. **app:** runs every check in `tests/app.spec.ts` against that URL (HTTPS, redirect, gallery, upload form). Add `E2E_UPLOAD=1` to also upload a test image.
-
-## Setup
-
-```bash
-cd e2e
-npm ci
-cp .env.example .env     # set DEPLOY_PROVIDER and that cloud's settings
+```
+Missing in e2e/.env for DEPLOY_PROVIDER=gke:
+  GCP_PROJECT_ID
+  GCP_SA_KEY_FILE
 ```
 
-Requires Google Chrome, which is used for the GitHub sign-in.
+| Block | Variables |
+| --- | --- |
+| Common | `DEPLOY_PROVIDER` (gke / eks / aks / do), `DEPLOY_ACTION`, `GITHUB_REPO`, `CLUSTER_NAME`, `IMAGE_TAG`, `TLS_MODE`, `WAIT_FOR_DEPLOY`, `DEPLOY_TIMEOUT_MIN`, `APP_WAIT_MIN` |
+| GKE | `GKE_WORKFLOW_FILE`, `GCP_PROJECT_ID`, `GCP_CLUSTER_ZONE`, `GCP_SA_KEY_FILE`, `GKE_DOMAIN`, optional `GKE_CLUSTER_NAME` |
+| EKS | `EKS_WORKFLOW_FILE`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `EKS_BUILD_IMAGES`, `EKS_DOMAIN`, optional `EKS_CLUSTER_NAME` |
+| AKS | `AKS_WORKFLOW_FILE`, `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AKS_RESOURCE_GROUP`, `AKS_DNS_LABEL`, `AKS_BUILD_IMAGES`, `AKS_DOMAIN`, optional `AKS_CLUSTER_NAME` |
+| DigitalOcean | `DO_WORKFLOW_FILE`, `DO_TOKEN`, `DO_DOMAIN`, optional `DO_CLUSTER_NAME` |
 
-## Run
+Details:
+
+- **Cluster name:** `<CLOUD>_CLUSTER_NAME` overrides `CLUSTER_NAME` for that cloud only.
+- **Domain:**
+  - An empty `<CLOUD>_DOMAIN=` serves the app on `<ip>.sslip.io` (on AKS, `<label>.<region>.cloudapp.azure.com`).
+  - Leaving the line out counts as missing.
+- **Credentials:**
+  - They're only ever logged as a length.
+  - `GCP_SA_KEY_FILE` points at the infra repo's key, as `.json` or single-line `.b64`.
+  - On EKS and AKS, the keys can stay empty, and the workflow then uses the repository secrets.
+- **Never commit:** `.env` and `.auth/` are git-ignored. Never commit them.
+
+### Override any setting for one run
+
+Variables set on the command line win over `.env`:
 
 ```bash
-npm run deploy           # cluster from DEPLOY_PROVIDER in .env
-npm run deploy:gke       # or name it: deploy:gke | deploy:eks | deploy:aks | deploy:do
-npm run uninstall        # eks / aks only: remove the app again
-npm run auth             # sign in to GitHub again
-npm run report           # HTML report of the last run
+IMAGE_TAG=1.0.7 npm run deploy:gke                  # deploy a specific image tag
+GKE_DOMAIN= npm run deploy:gke                      # serve on <ip>.sslip.io instead of the domain
+TLS_MODE=letsencrypt-staging npm run deploy:do      # test certificate issuance without rate limits
+EKS_BUILD_IMAGES=false npm run deploy:eks           # deploy IMAGE_TAG instead of building new images
+WAIT_FOR_DEPLOY=false npm run deploy:aks            # only start the workflow, don't wait or check
+E2E_UPLOAD=1 npm run deploy:gke                     # also upload a test image after the deploy
+CLUSTER_NAME=crack-detection-2 npm run deploy:gke   # another cluster
 ```
 
-Credentials the workflows need come from `.env` and are only ever logged as a length:
+Settings that affect the app checks:
 
-- **gke:** `GCP_SA_KEY_FILE`, which points at the key JSON or its base64 copy
-- **do:** `DO_TOKEN`
-- **eks / aks:** the keys can stay blank, and the workflow then uses the repository secrets
+- **`TLS_MODE=letsencrypt-staging` or `mkcert`:** the app checks accept the untrusted certificate.
+- **`TLS_MODE=none`:** the app checks are skipped, because they test HTTPS.
+- **`ALLOW_UNTRUSTED_TLS=1 npm test`:** accepts untrusted certificates when checking a staging or mkcert deployment without deploying.
 
-`.env` and `.auth/` are git-ignored. Never commit them.
+---
 
-Notes:
+## 5. Typical flows
 
-- With `TLS_MODE=letsencrypt-staging` or `mkcert`, the app checks accept the untrusted certificate.
-- With `TLS_MODE=none`, the app checks are skipped, because they test HTTPS.
-- The GitHub selectors are all in `lib/github.ts`.
+**First deploy on a cluster the infra repo just created (GKE):**
+```bash
+# in the infra repo: create the service account, its key and the cluster
+# in this folder:
+#   .env: DEPLOY_PROVIDER=gke, GCP_PROJECT_ID, GCP_CLUSTER_ZONE, CLUSTER_NAME, GCP_SA_KEY_FILE
+npm run deploy:gke
+npm run report           # if something failed
+```
+
+**Redeploy after new images were built:**
+```bash
+npm run deploy:gke       # IMAGE_TAG=auto picks the newest tag
+```
+
+**Check the live app without deploying:**
+```bash
+npm run test:gke
+```
+
+**Tear down (EKS / AKS):**
+```bash
+npm run uninstall:eks    # removes the load balancer cleanly
+# then destroy the cluster from the infra repo
+```
+
+---
+
+## 6. Run the app checks in GitHub Actions
+
+Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pick a `target` (`all`, `eks`, `aks` or `do`) or a `base_url`. The HTML report is attached to the run as the `playwright-report` artifact. CI has no `.env`, so it uses the default domains.
+
+---
+
+## 7. Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `Missing in e2e/.env ...` | Add the listed variables (copy the block from `.env.example`). |
+| `GitHub session expired or missing` | Run `npm run auth` and sign in. |
+| `GCP_SA_KEY_FILE not found` | Point it at the key file from the infra repo (`.json` or `.b64`). |
+| `Workflow input "..." not found` | The workflow's inputs changed. Check `<CLOUD>_WORKFLOW_FILE` and the input ids in `lib/config.ts`. |
+| Deploy run fails | Open the run URL printed in the terminal and read the failing step's log. |
+| App checks fail on HTTPS | The certificate may still be issuing. Rerun with `npm run test:<cloud>` in a few minutes. |
+
+The GitHub page selectors are all in `lib/github.ts`, and the workflow inputs are in `lib/config.ts`.

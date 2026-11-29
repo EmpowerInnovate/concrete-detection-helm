@@ -4,6 +4,8 @@ playwright-report/
 
 # Settings with cloud credentials (DO token, ...) - never commit
 .env
+.env.*
+!.env.example
 
 # GitHub session cookies and the last deployed URL - never commit
 .auth/

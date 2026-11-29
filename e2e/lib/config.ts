@@ -2,84 +2,120 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Settings for the deploy tests (tests/deploy-app.spec.ts), read from e2e/.env.
- * No passwords: you sign in to GitHub by hand. Cloud credentials the workflows need
- * (GCP key, DO token, ...) come from .env or files on your machine and are never printed.
+ * Settings for the deploy tests (tests/deploy-app.spec.ts).
+ *
+ * Every deployment value (cluster name, project, zone, region, domain, workflow file, ...) comes
+ * from e2e/.env - nothing about a specific cluster is hard-coded here. Copy .env.example and fill
+ * in the block for your cloud. Missing values are reported all at once before anything runs.
+ *
+ * No passwords: you sign in to GitHub by hand. Credentials the workflows need (GCP key, DO token,
+ * ...) come from .env or files on your machine and are never printed.
  */
 
 export type Provider = 'gke' | 'eks' | 'aks' | 'do';
 const PROVIDERS: Provider[] = ['gke', 'eks', 'aks', 'do'];
 
-const env = (name: string, fallback = '') => (process.env[name] ?? fallback).trim();
+/** Value of an env var; '' when unset. */
+const val = (name: string) => (process.env[name] ?? '').trim();
+/** True when the variable is present in .env / the shell, even if empty. */
+const isSet = (name: string) => process.env[name] !== undefined;
 
-const provider = env('DEPLOY_PROVIDER').toLowerCase() as Provider;
+// Tuning knobs keep a default; they don't describe a cluster.
+const knob = (name: string, fallback: string) => val(name) || fallback;
+
+const provider = val('DEPLOY_PROVIDER').toLowerCase() as Provider;
+const action = knob('DEPLOY_ACTION', 'deploy');
 
 export const deployCfg = {
   /** Set by `npm run deploy*`; without it only the normal app checks run. */
   enabled: process.env.DEPLOY === '1',
   provider,
-  repo: env('GITHUB_REPO', 'EmpowerInnovate/concrete-detection-helm'),
   /** deploy | uninstall (uninstall exists only for eks and aks). */
-  action: env('DEPLOY_ACTION', 'deploy'),
-  clusterName: env('CLUSTER_NAME', 'crack-detection-cluster'),
-  imageTag: env('IMAGE_TAG', 'auto'),
-  /** Empty = the workflow serves on <ip>.sslip.io (or the Azure name). */
-  domain: process.env.DOMAIN !== undefined ? env('DOMAIN') : '',
-  domainSet: process.env.DOMAIN !== undefined,
-  tlsMode: env('TLS_MODE', 'letsencrypt'),
-  waitForRun: env('WAIT_FOR_DEPLOY', 'true').toLowerCase() === 'true',
-  timeoutMs: Number(env('DEPLOY_TIMEOUT_MIN', '40')) * 60_000,
+  action,
+  tlsMode: knob('TLS_MODE', 'letsencrypt'),
+  waitForRun: knob('WAIT_FOR_DEPLOY', 'true').toLowerCase() === 'true',
+  timeoutMs: Number(knob('DEPLOY_TIMEOUT_MIN', '40')) * 60_000,
+  /** How long to wait for the app to answer after the run succeeded. */
+  appWaitMs: Number(knob('APP_WAIT_MIN', '10')) * 60_000,
+  /** Repo shown in messages before the full config is validated. */
+  repo: val('GITHUB_REPO'),
 };
 
-/** Workflow file and default domain per provider (from .github/workflows). */
-export const WORKFLOWS: Record<Provider, { file: string; defaultDomain: string; hasAction: boolean }> = {
-  gke: { file: 'MAHESH_DEPLOY-SSL-GKE.yaml', defaultDomain: 'maheshconcretegallery.online', hasAction: false },
-  eks: { file: 'MAHESH_DEPLOY-EKS.yaml', defaultDomain: 'crackdetectioneks.online', hasAction: true },
-  aks: { file: 'MAHESH_DEPLOY-AKS.yaml', defaultDomain: 'crackdetectionaks.online', hasAction: true },
-  do: { file: 'MAHESH_DEPLOY-SSL-DO.yaml', defaultDomain: 'crackdetectiondo.online', hasAction: false },
+/** Per-cloud variable names. `<P>_CLUSTER_NAME` falls back to CLUSTER_NAME (same name as the infra repo). */
+const PREFIX: Record<Provider, string> = { gke: 'GKE', eks: 'EKS', aks: 'AKS', do: 'DO' };
+
+/** Which variables each cloud needs. `required`: must have a value; `present`: must be in .env but may be empty. */
+const NEEDS: Record<Provider, { required: string[]; present: string[] }> = {
+  gke: { required: ['GCP_PROJECT_ID', 'GCP_CLUSTER_ZONE', 'GCP_SA_KEY_FILE'], present: [] },
+  eks: { required: ['AWS_REGION', 'EKS_BUILD_IMAGES'], present: ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'] },
+  aks: {
+    required: ['AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AKS_DNS_LABEL', 'AKS_BUILD_IMAGES'],
+    present: ['AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AKS_RESOURCE_GROUP'],
+  },
+  do: { required: ['DO_TOKEN'], present: [] },
 };
 
-export function checkProvider(): Provider {
+/** Validates .env for the chosen cloud and returns the resolved settings. */
+export function loadProviderConfig() {
   if (!PROVIDERS.includes(provider)) {
-    throw new Error(`Set DEPLOY_PROVIDER in e2e/.env to the cluster you created: ${PROVIDERS.join(' | ')}`);
+    throw new Error(`Set DEPLOY_PROVIDER in e2e/.env to the cloud whose cluster you created: ${PROVIDERS.join(' | ')}`);
   }
-  return provider;
-}
+  const P = PREFIX[provider];
+  const clusterVar = isSet(`${P}_CLUSTER_NAME`) && val(`${P}_CLUSTER_NAME`) ? `${P}_CLUSTER_NAME` : 'CLUSTER_NAME';
 
-function required(name: string): string {
-  const v = env(name);
-  if (!v) throw new Error(`Missing ${name} in e2e/.env (needed for DEPLOY_PROVIDER=${provider}).`);
-  return v;
+  const missing = [
+    ...['GITHUB_REPO', 'IMAGE_TAG', `${P}_WORKFLOW_FILE`, clusterVar, ...NEEDS[provider].required].filter((n) => !val(n)),
+    // The domain may be empty (= serve on <ip>.sslip.io), but it must be stated.
+    ...[`${P}_DOMAIN`, ...NEEDS[provider].present].filter((n) => !isSet(n)),
+  ];
+  if (missing.length) {
+    throw new Error(
+      `Missing in e2e/.env for DEPLOY_PROVIDER=${provider}:\n  ${missing.join('\n  ')}\n` +
+        'Copy the matching block from .env.example and fill it in.',
+    );
+  }
+
+  return {
+    provider,
+    repo: val('GITHUB_REPO'),
+    workflowFile: val(`${P}_WORKFLOW_FILE`),
+    clusterName: val(clusterVar),
+    domain: val(`${P}_DOMAIN`),
+    imageTag: val('IMAGE_TAG'),
+    /** Only eks and aks have an action input (deploy | uninstall). */
+    hasAction: provider === 'eks' || provider === 'aks',
+  };
 }
 
 /** Single-line base64 GCP key: GCP_SA_KEY_FILE may point at the key JSON or at its .b64 copy. */
 function gcpKeyBase64(): string {
-  const file = required('GCP_SA_KEY_FILE').replace(/^~(?=\/)/, process.env.HOME ?? '~');
+  const file = val('GCP_SA_KEY_FILE').replace(/^~(?=\/)/, process.env.HOME ?? '~');
   if (!fs.existsSync(file)) throw new Error(`GCP_SA_KEY_FILE not found: ${file}`);
   const raw = fs.readFileSync(file, 'utf8').trim();
   const b64 = raw.startsWith('{') ? Buffer.from(raw).toString('base64') : raw.replace(/\s+/g, '');
   const key = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
   if (key.type !== 'service_account') throw new Error(`${path.basename(file)} is not a service account key.`);
+  if (key.project_id && key.project_id !== val('GCP_PROJECT_ID')) {
+    console.warn(`Note: the key belongs to project ${key.project_id}, GCP_PROJECT_ID is ${val('GCP_PROJECT_ID')}.`);
+  }
   return b64;
 }
 
 /**
- * Inputs for the "Run workflow" form, by input id. Also returns which ones are secret
- * (only their length is ever logged).
+ * Inputs for the "Run workflow" form, by input id (from .github/workflows/MAHESH_DEPLOY-*.yaml),
+ * and which of them are secret (only their length is ever logged).
  */
-export function workflowInputs(p: Provider): { inputs: Record<string, string>; secret: string[] } {
-  const domain = deployCfg.domainSet ? deployCfg.domain : WORKFLOWS[p].defaultDomain;
-  const common = { domain, tls_mode: deployCfg.tlsMode };
+export function workflowInputs(c: ReturnType<typeof loadProviderConfig>): { inputs: Record<string, string>; secret: string[] } {
+  const common = { image_tag: c.imageTag, domain: c.domain, tls_mode: deployCfg.tlsMode };
 
-  switch (p) {
+  switch (c.provider) {
     case 'gke':
       return {
         inputs: {
           gcp_sa_key_base64: gcpKeyBase64(),
-          gcp_cluster_name: deployCfg.clusterName,
-          gcp_cluster_zone: env('GCP_CLUSTER_ZONE', 'us-central1-a'),
-          gcp_project_id: required('GCP_PROJECT_ID'),
-          image_tag: deployCfg.imageTag,
+          gcp_cluster_name: c.clusterName,
+          gcp_cluster_zone: val('GCP_CLUSTER_ZONE'),
+          gcp_project_id: val('GCP_PROJECT_ID'),
           ...common,
         },
         secret: ['gcp_sa_key_base64'],
@@ -87,14 +123,13 @@ export function workflowInputs(p: Provider): { inputs: Record<string, string>; s
     case 'eks':
       return {
         inputs: {
-          action: deployCfg.action,
-          // Blank = the workflow uses the repository secrets AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
-          aws_access_key_id: env('AWS_ACCESS_KEY_ID'),
-          aws_secret_access_key: env('AWS_SECRET_ACCESS_KEY'),
-          aws_region: env('AWS_REGION', 'us-east-1'),
-          eks_cluster_name: deployCfg.clusterName,
-          build_images: env('BUILD_IMAGES', 'true'),
-          image_tag: deployCfg.imageTag,
+          action,
+          // Empty = the workflow uses the repository secrets AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
+          aws_access_key_id: val('AWS_ACCESS_KEY_ID'),
+          aws_secret_access_key: val('AWS_SECRET_ACCESS_KEY'),
+          aws_region: val('AWS_REGION'),
+          eks_cluster_name: c.clusterName,
+          build_images: val('EKS_BUILD_IMAGES'),
           ...common,
         },
         secret: ['aws_access_key_id', 'aws_secret_access_key'],
@@ -102,17 +137,16 @@ export function workflowInputs(p: Provider): { inputs: Record<string, string>; s
     case 'aks':
       return {
         inputs: {
-          action: deployCfg.action,
-          azure_subscription_id: required('AZURE_SUBSCRIPTION_ID'),
-          azure_tenant_id: required('AZURE_TENANT_ID'),
-          // Blank = the workflow uses the repository secrets AZURE_CLIENT_ID / AZURE_CLIENT_SECRET.
-          azure_client_id: env('AZURE_CLIENT_ID'),
-          azure_client_secret: env('AZURE_CLIENT_SECRET'),
-          aks_cluster_name: deployCfg.clusterName,
-          aks_resource_group: env('AKS_RESOURCE_GROUP'),
-          build_images: env('BUILD_IMAGES', 'true'),
-          image_tag: deployCfg.imageTag,
-          dns_label: env('AKS_DNS_LABEL', 'crack-detection-mahesh'),
+          action,
+          azure_subscription_id: val('AZURE_SUBSCRIPTION_ID'),
+          azure_tenant_id: val('AZURE_TENANT_ID'),
+          // Empty = the workflow uses the repository secrets AZURE_CLIENT_ID / AZURE_CLIENT_SECRET.
+          azure_client_id: val('AZURE_CLIENT_ID'),
+          azure_client_secret: val('AZURE_CLIENT_SECRET'),
+          aks_cluster_name: c.clusterName,
+          aks_resource_group: val('AKS_RESOURCE_GROUP'),
+          build_images: val('AKS_BUILD_IMAGES'),
+          dns_label: val('AKS_DNS_LABEL'),
           ...common,
         },
         secret: ['azure_client_secret'],
@@ -120,9 +154,8 @@ export function workflowInputs(p: Provider): { inputs: Record<string, string>; s
     case 'do':
       return {
         inputs: {
-          do_token: required('DO_TOKEN'),
-          do_cluster_name: deployCfg.clusterName,
-          image_tag: deployCfg.imageTag,
+          do_token: val('DO_TOKEN'),
+          do_cluster_name: c.clusterName,
           ...common,
         },
         secret: ['do_token'],
