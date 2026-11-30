@@ -21,7 +21,7 @@ test(`${deployCfg.action} crack-detection on ${deployCfg.provider || '?'}`, asyn
 
   const c = loadProviderConfig();
   if (deployCfg.action !== 'deploy' && !c.hasAction) {
-    throw new Error(`DEPLOY_ACTION=${deployCfg.action} is not supported by ${c.workflowFile} (only eks and aks can uninstall).`);
+    throw new Error(`DEPLOY_ACTION=${deployCfg.action} is not supported by ${c.workflowFile} (eks/aks: deploy | uninstall, do: deploy | remove-dns-record).`);
   }
   console.log(`Cluster "${c.clusterName}" on ${c.provider}, domain: ${c.domain || '(empty -> <ip>.sslip.io)'}`);
 

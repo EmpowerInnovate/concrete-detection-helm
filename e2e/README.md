@@ -63,8 +63,23 @@ Every deploy command runs these steps in order:
 | `npm run uninstall` | Uninstall from the cloud in `DEPLOY_PROVIDER` |
 | `npm run uninstall:eks` | Remove the app, ingress controller (and its NLB) and cert-manager from **EKS** |
 | `npm run uninstall:aks` | Remove the app, ingress controller and cert-manager from **AKS** |
+| `npm run dns:remove:do` | **DigitalOcean:** delete only the domain's **A record** in the DNS home account (`DNS_DO_TOKEN`). The domain stays, so the name servers at Hostinger never change. Run it before destroying the DOKS cluster. |
 
 GKE and DigitalOcean workflows have no uninstall. To remove the app there, destroy the cluster from the infra repo.
+
+#### DigitalOcean: the domain lives in one fixed "DNS home" account
+
+A domain can be in only **one** DigitalOcean account worldwide. If the cluster is in another account than the one that has `crackdetectiondo.online`, adding it fails with `domain '…': name already exists (422)`. So the DNS work always uses the DNS home's token, wherever the cluster is:
+
+| Setting (`.env.do`) | Workflow input | Account |
+| --- | --- | --- |
+| `DO_TOKEN` | `do_token` | the one with the **cluster** (any account; from the infra repo if empty) |
+| `DNS_DO_TOKEN` | `dns_do_token` | the one that **keeps the domain** (Networking → Domains). Empty = `DO_TOKEN` |
+
+- **Deploy** (`npm run deploy:do`): creates or updates the domain's A record (`@`) in the DNS home to the new load balancer IP. It adds the domain only if the DNS home doesn't have it yet (first time).
+- **Remove** (`npm run dns:remove:do`): deletes only that A record. The domain and its name servers (`ns1/ns2/ns3.digitalocean.com`) stay.
+- A token with only the **domain** scopes (read, create, update, delete) is enough for `DNS_DO_TOKEN`.
+- Two clusters can't share one hostname: the last deploy wins. Use another `DOMAIN` (e.g. a subdomain) per cluster if you need both at once.
 
 ### Check an app that's already deployed
 
@@ -108,7 +123,7 @@ The layout is the same as the infra repo's `e2e/`, and the cluster and cloud var
 | `.env.gcp` | `deploy:gke`, `test:gke` | `DEPLOY_WORKFLOW_FILE`, `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE`, `GCP_SA_ID`, `GCP_SA_KEY_FILE`, `DOMAIN` |
 | `.env.aws` | `deploy:eks`, `uninstall:eks`, `test:eks` | `DEPLOY_WORKFLOW_FILE`, `AWS_CLUSTER_NAME`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `BUILD_IMAGES`, `DOMAIN` |
 | `.env.azure` | `deploy:aks`, `uninstall:aks`, `test:aks` | `DEPLOY_WORKFLOW_FILE`, `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET`, `AZ_RESOURCE_GROUP`, `AZ_DNS_LABEL`, `BUILD_IMAGES`, `DOMAIN` |
-| `.env.do` | `deploy:do`, `test:do` | `DEPLOY_WORKFLOW_FILE`, `DO_CLUSTER_NAME`, `DO_TOKEN`, `DOMAIN` |
+| `.env.do` | `deploy:do`, `dns:remove:do`, `test:do` | `DEPLOY_WORKFLOW_FILE`, `DO_CLUSTER_NAME`, `DO_TOKEN`, `DOMAIN`, `DNS_DO_TOKEN` |
 
 How the files combine:
 
@@ -218,6 +233,7 @@ npm run test:gke
 **Tear down:**
 ```bash
 npm run uninstall:eks    # EKS / AKS: remove the app (and its load balancer) first
+npm run dns:remove:do    # DigitalOcean: remove the domain's A record (the domain itself stays)
 # then in the infra repo: npm run cluster:destroy | aws:cluster:destroy | az:cluster:destroy | do:cluster:destroy
 ```
 

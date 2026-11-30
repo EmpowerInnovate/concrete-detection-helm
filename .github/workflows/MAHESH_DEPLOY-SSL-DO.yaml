@@ -3,8 +3,13 @@ name: Mahesh-DO-SSL-deploy crack detection
 # Triggered manually from the GitHub Actions tab.
 # Deploys the crack-detection app to a DOKS cluster behind an ingress-nginx controller.
 # The app is served on https://crackdetectiondo.online/ by default (the "domain" input).
-# The domain is hosted in DigitalOcean DNS (added to the account on the first run if missing);
-# its A record (@) is pointed at the load balancer IP before the certificate is requested.
+# The domain is hosted in DigitalOcean DNS in ONE fixed account, the "DNS home" (dns_do_token).
+# The cluster can be in any account (do_token): only the A record (@) in the DNS home is changed,
+# never the domain itself, so the name servers at the registrar never change. (A domain can be
+# in only one DigitalOcean account worldwide - adding it to a second account fails with
+# "name already exists".) Empty dns_do_token = the cluster's do_token is used for DNS too.
+# action=remove-dns-record only deletes that A record (e.g. before destroying the cluster);
+# the domain stays in the DNS home for the next deploy.
 # The registrar (Hostinger) must use ns1/ns2/ns3.digitalocean.com - the run fails and prints
 # them until it does. The bare IP keeps serving HTTP.
 # Clear the "domain" input to serve on a name built from the load balancer IP instead:
@@ -24,13 +29,25 @@ name: Mahesh-DO-SSL-deploy crack detection
 on:
   workflow_dispatch:
     inputs:
-      do_token:
-        description: "DigitalOcean API Token"
+      action:
+        description: "deploy = deploy the app | remove-dns-record = only delete the domain's A record in the DNS home (the domain itself is kept)"
         required: true
+        default: "deploy"
+        type: choice
+        options:
+          - deploy
+          - remove-dns-record
+      do_token:
+        description: "DigitalOcean API Token of the account with the cluster (not needed for remove-dns-record if dns_do_token is set)"
+        required: false
+        type: string
+      dns_do_token:
+        description: "DigitalOcean API Token of the account that keeps the domain (DNS home). Empty = do_token"
+        required: false
         type: string
       do_cluster_name:
-        description: "[DigitalOcean] DOKS cluster name"
-        required: true
+        description: "[DigitalOcean] DOKS cluster name (not needed for remove-dns-record)"
+        required: false
         type: string
       image_tag:
         description: 'Docker image tag to deploy (set to "auto" to automatically deploy the latest version tag, e.g. 1.0.5)'
@@ -61,6 +78,9 @@ jobs:
       TLS_MODE: ${{ github.event.inputs.tls_mode }}
       TLS_SECRET: concrete-gallery-tls
       DOMAIN: ${{ github.event.inputs.domain }}
+      ACTION: ${{ github.event.inputs.action || 'deploy' }}
+      # DNS steps use the DNS home's token; without one, the cluster's token.
+      DNS_DO_TOKEN: ${{ github.event.inputs.dns_do_token || github.event.inputs.do_token }}
 
     steps:
     - name: Checkout code
@@ -72,19 +92,31 @@ jobs:
         echo "  Pipeline Input Parameters"
         echo "================================================"
         echo "  do_cluster_name : ${{ github.event.inputs.do_cluster_name }}"
+        echo "  action          : $ACTION"
         echo "  do_token        : ${{ github.event.inputs.do_token != '' && '*** provided ***' || 'NOT provided' }}"
+        echo "  dns_do_token    : ${{ github.event.inputs.dns_do_token != '' && '*** provided (DNS home) ***' || '(empty -> do_token)' }}"
         echo "  image_tag       : ${{ github.event.inputs.image_tag }}"
         echo "  domain          : ${{ github.event.inputs.domain != '' && github.event.inputs.domain || '(blank -> <ip>.sslip.io)' }}"
         echo "  tls_mode        : ${{ github.event.inputs.tls_mode }}"
         echo "================================================"
 
+        if [[ "$ACTION" == "deploy" ]]; then
+          [[ -n "${{ github.event.inputs.do_token }}" ]] || { echo "::error::do_token (the cluster's account) is required to deploy"; exit 1; }
+          [[ -n "${{ github.event.inputs.do_cluster_name }}" ]] || { echo "::error::do_cluster_name is required to deploy"; exit 1; }
+        else
+          [[ -n "$DOMAIN" ]] || { echo "::error::remove-dns-record needs the domain input"; exit 1; }
+          [[ -n "$DNS_DO_TOKEN" ]] || { echo "::error::remove-dns-record needs dns_do_token (or do_token)"; exit 1; }
+        fi
+
     - name: Log in to DockerHub
+      if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       uses: docker/login-action@v3
       with:
         username: ${{ secrets.MAHESH_DOCKER_USERNAME }}
         password: ${{ secrets.MAHESH_DOCKER_PASSWORD }}
 
     - name: Resolve Docker Image Tag
+      if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       id: resolve_tag
       run: |
         INPUT_TAG="${{ github.event.inputs.image_tag }}"
@@ -105,6 +137,7 @@ jobs:
         fi
 
     - name: Verify Docker images exist
+      if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       run: |
         docker manifest inspect ${{ secrets.MAHESH_DOCKER_USERNAME }}/image-upload-logic:${{ steps.resolve_tag.outputs.tag }} > /dev/null
         docker manifest inspect ${{ secrets.MAHESH_DOCKER_USERNAME }}/crack-detection-logic:${{ steps.resolve_tag.outputs.tag }} > /dev/null
@@ -113,17 +146,21 @@ jobs:
     - name: Install doctl
       uses: digitalocean/action-doctl@v2
       with:
-        token: ${{ github.event.inputs.do_token }}
+        # Cluster account for deploy; for remove-dns-record only the DNS home token may be given.
+        token: ${{ github.event.inputs.do_token || github.event.inputs.dns_do_token }}
 
     - name: Save DigitalOcean Kubeconfig
+      if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       run: |
         doctl kubernetes cluster kubeconfig save ${{ github.event.inputs.do_cluster_name }}
 
     - name: Install Helm
+      if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       run: |
         curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
     - name: Ensure NGINX Ingress Controller is installed and configured
+      if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       run: |
         # The DO manifest enables PROXY protocol on both the load balancer and nginx. Turn it off on
         # both sides: with it on, in-cluster requests to the LB IP (cert-manager's HTTP-01 self-check)
@@ -141,6 +178,7 @@ jobs:
         kubectl delete validatingwebhookconfigurations -l app.kubernetes.io/name=ingress-nginx --ignore-not-found=true || true
 
     - name: Retrieve Ingress LoadBalancer IP
+      if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       id: ingress-ip
       run: |
         for i in {1..60}; do
@@ -167,23 +205,35 @@ jobs:
     # DNS must point at the new IP before cert-manager requests the certificate:
     # Let's Encrypt validates by fetching http://<domain>/.well-known/acme-challenge/...
     - name: Update DNS Records with Ingress IP
-      if: ${{ github.event.inputs.domain != '' }}
+      if: ${{ github.event.inputs.action != 'remove-dns-record' && (github.event.inputs.domain != '') }}
       env:
         TTL: 300
       run: |
+        echo "::add-mask::$DNS_DO_TOKEN"
+        # Every DNS call goes to the DNS home account (dns_do_token), whatever account the cluster is in.
+        dodns() { doctl --access-token "$DNS_DO_TOKEN" "$@"; }
         NEW_IP="${{ steps.ingress-ip.outputs.ingressIp }}"
         if [[ -z "$NEW_IP" ]]; then
           echo "❌ Error: Ingress IP address is empty!"
           exit 1
         fi
 
-        if ! doctl compute domain get "$DOMAIN" >/dev/null 2>&1; then
-          echo "📌 Domain $DOMAIN not found in DigitalOcean DNS. Adding it..."
-          doctl compute domain create "$DOMAIN"
+        if ! dodns compute domain get "$DOMAIN" >/dev/null 2>&1; then
+          # Normally only on the very first deploy: the domain is then kept in the DNS home for good.
+          echo "📌 Domain $DOMAIN not found in the DNS home account. Adding it there (first time only)..."
+          if ! OUT=$(dodns compute domain create "$DOMAIN" 2>&1); then
+            echo "$OUT"
+            if grep -qi "already exists" <<<"$OUT"; then
+              # DigitalOcean domain names are unique across ALL accounts.
+              echo "::error::$DOMAIN is in ANOTHER DigitalOcean account's DNS (a domain can be in only one account worldwide), not in the account of the token used for DNS. Set dns_do_token to an API token of the account that has $DOMAIN under Networking > Domains (the DNS home) and re-run. (Or, to move it: delete it there under Networking > Domains > $DOMAIN > More > Delete, then re-run.)"
+            fi
+            exit 1
+          fi
+          echo "$OUT"
         fi
 
         echo "🔍 Fetching existing A record for $DOMAIN..."
-        RECORD_INFO=$(doctl compute domain records list "$DOMAIN" --format ID,Type,Name,Data --no-header 2>/dev/null | awk '$2=="A" && ($3=="@" || $3=="") {print $1, $4}' || true)
+        RECORD_INFO=$(dodns compute domain records list "$DOMAIN" --format ID,Type,Name,Data --no-header 2>/dev/null | awk '$2=="A" && ($3=="@" || $3=="") {print $1, $4}' || true)
 
         if [[ -n "$RECORD_INFO" ]]; then
           RECORD_ID=$(echo "$RECORD_INFO" | awk '{print $1}')
@@ -193,12 +243,12 @@ jobs:
             echo "✅ The existing A record already points to $NEW_IP. No update needed."
           else
             echo "🔄 Updating existing A record (ID: $RECORD_ID) for $DOMAIN..."
-            doctl compute domain records update "$DOMAIN" --record-id "$RECORD_ID" --record-data "$NEW_IP"
+            dodns compute domain records update "$DOMAIN" --record-id "$RECORD_ID" --record-data "$NEW_IP"
             echo "✅ A record updated!"
           fi
         else
           echo "📌 No existing A record found. Creating a new one..."
-          doctl compute domain records create "$DOMAIN" \
+          dodns compute domain records create "$DOMAIN" \
             --record-type A \
             --record-name "@" \
             --record-data "$NEW_IP" \
@@ -233,7 +283,7 @@ jobs:
         exit 1
 
     - name: Install cert-manager and Let's Encrypt issuers
-      if: ${{ startsWith(github.event.inputs.tls_mode, 'letsencrypt') }}
+      if: ${{ github.event.inputs.action != 'remove-dns-record' && (startsWith(github.event.inputs.tls_mode, 'letsencrypt')) }}
       env:
         ACME_EMAIL: ${{ secrets.LETSENCRYPT_EMAIL }}
       run: |
@@ -279,7 +329,7 @@ jobs:
         kubectl wait --for=condition=Ready clusterissuer/letsencrypt-prod clusterissuer/letsencrypt-staging --timeout=120s
 
     - name: Create TLS secret from mkcert certificate
-      if: ${{ github.event.inputs.tls_mode == 'mkcert' }}
+      if: ${{ github.event.inputs.action != 'remove-dns-record' && (github.event.inputs.tls_mode == 'mkcert') }}
       env:
         TLS_CERT: ${{ secrets.DO_TLS_CERT }}
         TLS_KEY: ${{ secrets.DO_TLS_KEY }}
@@ -300,6 +350,7 @@ jobs:
         rm -f tls.crt tls.key
 
     - name: Deploy Application using Helm on DigitalOcean
+      if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       run: |
         helm upgrade --install nfs-server ./nfsserverChart
         kubectl rollout status deployment nfs-server-depl --timeout=180s
@@ -353,7 +404,7 @@ jobs:
         done
 
     - name: Wait for Let's Encrypt certificate
-      if: ${{ startsWith(github.event.inputs.tls_mode, 'letsencrypt') }}
+      if: ${{ github.event.inputs.action != 'remove-dns-record' && (startsWith(github.event.inputs.tls_mode, 'letsencrypt')) }}
       run: |
         # cert-manager creates the Certificate from the ingress annotation a few seconds after deploy.
         for i in {1..30}; do
@@ -370,6 +421,7 @@ jobs:
         kubectl get certificate "$TLS_SECRET"
 
     - name: Verify and summarize deployment
+      if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       env:
         IP: ${{ steps.ingress-ip.outputs.ingressIp }}
         TAG: ${{ steps.resolve_tag.outputs.tag }}
@@ -422,3 +474,29 @@ jobs:
           echo "- TLS mode: \`$TLS_MODE\`"
           echo "- Image tag: \`$TAG\`"
         } >> "$GITHUB_STEP_SUMMARY"
+
+    # Only for action=remove-dns-record (e.g. before the cluster is destroyed): delete the A record(s)
+    # of the domain in the DNS home. The domain itself is KEPT, so the registrar's name servers and
+    # the next deploy (from any account) keep working.
+    - name: Remove the domain's A record from the DNS home
+      if: ${{ github.event.inputs.action == 'remove-dns-record' }}
+      run: |
+        echo "::add-mask::$DNS_DO_TOKEN"
+        dodns() { doctl --access-token "$DNS_DO_TOKEN" "$@"; }
+        DOMAIN="${DOMAIN,,}"; DOMAIN="${DOMAIN%.}"
+        if ! dodns compute domain get "$DOMAIN" >/dev/null 2>&1; then
+          echo "::error::$DOMAIN is not in the DNS home account of dns_do_token (Networking > Domains). Use the token of the account that has it."
+          exit 1
+        fi
+        IDS=$(dodns compute domain records list "$DOMAIN" --format ID,Type,Name,Data --no-header | awk '$2=="A" && ($3=="@" || $3=="") {print $1}')
+        if [[ -z "$IDS" ]]; then
+          echo "No A record (@) for $DOMAIN - nothing to remove. The domain stays in the DNS home."
+          exit 0
+        fi
+        for ID in $IDS; do
+          dodns compute domain records delete "$DOMAIN" "$ID" --force
+          echo "Deleted A record $ID of $DOMAIN"
+        done
+        LEFT=$(dodns compute domain records list "$DOMAIN" --format Type,Name --no-header | awk '$1=="A" && ($2=="@" || $2=="")' | wc -l)
+        [[ "$LEFT" -eq 0 ]] || { echo "::error::$LEFT A record(s) still there"; exit 1; }
+        echo "Done: $DOMAIN has no A record now; the domain (and its name servers) stay in the DNS home."

@@ -42,7 +42,7 @@ export const deployCfg = {
   /** Set by `npm run deploy*`; without it only the normal app checks run. */
   enabled: process.env.DEPLOY === '1',
   provider,
-  /** deploy | uninstall (uninstall exists only for eks and aks). */
+  /** deploy | uninstall (eks, aks) | remove-dns-record (do). */
   action,
   tlsMode: knob('TLS_MODE', 'letsencrypt'),
   waitForRun: knob('WAIT_FOR_DEPLOY', 'true').toLowerCase() === 'true',
@@ -71,7 +71,7 @@ const NEEDS: Record<Provider, { required: string[]; present: string[] }> = {
     required: ['AZ_SUBSCRIPTION_ID', 'AZ_TENANT_ID', 'AZ_DNS_LABEL', 'BUILD_IMAGES'],
     present: ['AZ_CLIENT_ID', 'AZ_CLIENT_SECRET', 'AZ_RESOURCE_GROUP'],
   },
-  do: { required: ['DO_TOKEN'], present: [] },
+  do: { required: ['DO_TOKEN'], present: ['DNS_DO_TOKEN'] },
 };
 
 export const expandHome = (p: string) => p.replace(/^~(?=$|\/)/, process.env.HOME ?? '~');
@@ -127,8 +127,8 @@ export function loadProviderConfig() {
     clusterName: val(CLUSTER_VAR[provider]),
     domain: val('DOMAIN'),
     imageTag: val('IMAGE_TAG'),
-    /** Only eks and aks have an action input (deploy | uninstall). */
-    hasAction: provider === 'eks' || provider === 'aks',
+    /** eks and aks: action deploy | uninstall; do: deploy | remove-dns-record. */
+    hasAction: provider === 'eks' || provider === 'aks' || provider === 'do',
   };
 }
 
@@ -217,11 +217,14 @@ export function workflowInputs(c: ReturnType<typeof loadProviderConfig>): { inpu
     case 'do':
       return {
         inputs: {
+          action,
           do_token: val('DO_TOKEN'),
+          // The account that keeps the domain; empty = the workflow uses do_token for DNS too.
+          dns_do_token: val('DNS_DO_TOKEN'),
           do_cluster_name: c.clusterName,
           ...common,
         },
-        secret: ['do_token'],
+        secret: ['do_token', 'dns_do_token'],
       };
   }
 }

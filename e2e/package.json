@@ -13,6 +13,7 @@
     "uninstall": "DEPLOY=1 DEPLOY_ACTION=uninstall playwright test",
     "uninstall:eks": "DEPLOY=1 DEPLOY_ACTION=uninstall DEPLOY_PROVIDER=eks playwright test",
     "uninstall:aks": "DEPLOY=1 DEPLOY_ACTION=uninstall DEPLOY_PROVIDER=aks playwright test",
+    "dns:remove:do": "DEPLOY=1 DEPLOY_ACTION=remove-dns-record DEPLOY_PROVIDER=do playwright test --project=deploy",
     "test": "playwright test",
     "test:gke": "playwright test --project=gke",
     "test:eks": "playwright test --project=eks",
