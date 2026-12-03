@@ -63,23 +63,8 @@ Every deploy command runs these steps in order:
 | `npm run uninstall` | Uninstall from the cloud in `DEPLOY_PROVIDER` |
 | `npm run uninstall:eks` | Remove the app, ingress controller (and its NLB) and cert-manager from **EKS** |
 | `npm run uninstall:aks` | Remove the app, ingress controller and cert-manager from **AKS** |
-| `npm run dns:remove:do` | **DigitalOcean:** delete only the domain's **A record** in the DNS home account (`DNS_DO_TOKEN`). The domain stays, so the name servers at Hostinger never change. Run it before destroying the DOKS cluster. |
 
 GKE and DigitalOcean workflows have no uninstall. To remove the app there, destroy the cluster from the infra repo.
-
-#### DigitalOcean: the domain lives in one fixed "DNS home" account
-
-A domain can be in only **one** DigitalOcean account worldwide. If the cluster is in another account than the one that has `crackdetectiondo.online`, adding it fails with `domain '…': name already exists (422)`. So the DNS work always uses the DNS home's token, wherever the cluster is:
-
-| Setting (`.env.do`) | Workflow input | Account |
-| --- | --- | --- |
-| `DO_TOKEN` | `do_token` | the one with the **cluster** (any account; from the infra repo if empty) |
-| `DNS_DO_TOKEN` | `dns_do_token` | the one that **keeps the domain** (Networking → Domains). Empty = `DO_TOKEN` |
-
-- **Deploy** (`npm run deploy:do`): creates or updates the domain's A record (`@`) in the DNS home to the new load balancer IP. It adds the domain only if the DNS home doesn't have it yet (first time).
-- **Remove** (`npm run dns:remove:do`): deletes only that A record. The domain and its name servers (`ns1/ns2/ns3.digitalocean.com`) stay.
-- A token with only the **domain** scopes (read, create, update, delete) is enough for `DNS_DO_TOKEN`.
-- Two clusters can't share one hostname: the last deploy wins. Use another `DOMAIN` (e.g. a subdomain) per cluster if you need both at once.
 
 ### Check an app that's already deployed
 
@@ -119,11 +104,11 @@ The layout is the same as the infra repo's `e2e/`, and the cluster and cloud var
 
 | File | Read by | Holds |
 | --- | --- | --- |
-| `.env` | every command | `HEADLESS`, `DEPLOY_PROVIDER`, `GITHUB_REPO`, `GITHUB_FORM`, `GITHUB_FORM_WAIT_MIN`, `IMAGE_TAG`, `TLS_MODE`, `WAIT_FOR_DEPLOY`, `DEPLOY_TIMEOUT_MIN`, `APP_WAIT_MIN`, and the infra link: `INFRA_E2E_DIR`, `INFRA_PROFILE`, `INFRA_GKE_KEY` |
+| `.env` | every command | `HEADLESS`, `DEPLOY_PROVIDER`, `GITHUB_REPO`, `GITHUB_FORM`, `GITHUB_FORM_WAIT_MIN`, `IMAGE_TAG`, `TLS_MODE`, `WAIT_FOR_DEPLOY`, `DEPLOY_TIMEOUT_MIN`, `APP_WAIT_MIN`, and the infra link: `INFRA_E2E_DIR`, `INFRA_PROFILE` |
 | `.env.gcp` | `deploy:gke`, `test:gke` | `DEPLOY_WORKFLOW_FILE`, `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE`, `GCP_SA_ID`, `GCP_SA_KEY_FILE`, `DOMAIN` |
 | `.env.aws` | `deploy:eks`, `uninstall:eks`, `test:eks` | `DEPLOY_WORKFLOW_FILE`, `AWS_CLUSTER_NAME`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `BUILD_IMAGES`, `DOMAIN` |
 | `.env.azure` | `deploy:aks`, `uninstall:aks`, `test:aks` | `DEPLOY_WORKFLOW_FILE`, `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET`, `AZ_RESOURCE_GROUP`, `AZ_DNS_LABEL`, `BUILD_IMAGES`, `DOMAIN` |
-| `.env.do` | `deploy:do`, `dns:remove:do`, `test:do` | `DEPLOY_WORKFLOW_FILE`, `DO_CLUSTER_NAME`, `DO_TOKEN`, `DOMAIN`, `DNS_DO_TOKEN` |
+| `.env.do` | `deploy:do`, `test:do` | `DEPLOY_WORKFLOW_FILE`, `DO_CLUSTER_NAME`, `DO_TOKEN`, `DOMAIN` |
 
 How the files combine:
 
@@ -144,7 +129,7 @@ Set `INFRA_E2E_DIR` in `.env` to the infra repo's `e2e` folder (it's in `.env.ex
 
 | Cloud | From the infra repo's settings | From the infra repo's `output/` |
 | --- | --- | --- |
-| GKE | `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE` | `<account>-key.json.b64` → `GCP_SA_KEY_FILE` |
+| GKE | `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE`, `SA_ID` | `<SA_ID>-key.json.b64` (e.g. `crack-detection-deployer`, from `npm run gcp:credentials`) → `GCP_SA_KEY_FILE` |
 | EKS | `AWS_CLUSTER_NAME`, `AWS_REGION` | `aws-credentials.json` → `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (the IAM user that created the cluster) |
 | AKS | `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_RESOURCE_GROUP` (default `<cluster>-rg`) | `azure-credentials.json` → `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET` |
 | DOKS | `DO_CLUSTER_NAME` | `do-credentials.json` → `DO_TOKEN` |
@@ -157,10 +142,8 @@ Set `INFRA_E2E_DIR` in `.env` to the infra repo's `e2e` folder (it's in `.env.ex
     GCP_SA_KEY_FILE = .../output/empowerinnovate-sa-key.json.b64   <- infra output/ (admin account empowerinnovate-sa)
   ```
 - **`INFRA_PROFILE`:** the `PROFILE` you used in the infra repo. It reads `.env.<profile>.<cloud>` and `output/<profile>/` there.
-- **`INFRA_GKE_KEY`** (GKE only) chooses whose infra key to deploy with:
-  - `admin` (default): the main admin account (`SA_ID`, Owner).
-  - `app`: the target account (`APP_SA_NAME`). Its four roles may not cover DNS, the static IP and cluster RBAC.
-- **Credentials don't exist yet:** create them in the infra repo first (`npm run main-sa`, `aws:credentials`, `az:credentials` or `do:credentials`). The deploy stops and tells you which command to run.
+- **GKE key:** the infra repo's single cluster service account (`SA_ID`, e.g. `crack-detection-deployer`). Its roles (Kubernetes Engine Admin, Compute Admin, Service Account User, Storage Admin, DNS Administrator) cover the app deploy as well. With `NEW_KEY=true` there, every `npm run gcp:credentials` writes a fresh key, and this repo always reads the current one.
+- **Credentials don't exist yet:** create them in the infra repo first (`npm run gcp:credentials`, `aws:credentials`, `az:credentials` or `do:credentials`). The deploy stops and tells you which command to run.
 
 ### Profiles (several accounts)
 
@@ -176,11 +159,11 @@ GKE gets the key in one of three ways, tried in this order:
    - **Key reuse:** on later runs, the saved key is reused as long as the *Keys* tab still shows it as active. Otherwise a new key is created, so keys don't pile up (an account can have at most 10). `GCP_NEW_KEY=1` forces a new key.
    - **If the account isn't listed:** the step falls back to `GCP_SA_KEY_FILE`.
 2. **`GCP_SA_KEY_FILE`:** the deploy uses that file as it is (`.json` or `.b64`), with no console step.
-3. **Infra link:** with `GCP_SA_KEY_FILE` empty and `INFRA_E2E_DIR` set, the key comes from the infra repo's `output/`, chosen by `INFRA_GKE_KEY`.
+3. **Infra link:** with `GCP_SA_KEY_FILE` empty and `INFRA_E2E_DIR` set, the key is the infra repo's cluster service account key (`output/<SA_ID>-key.json.b64`).
 
 If the console says key creation is disabled, the organization policy `iam.disableServiceAccountKeyCreation` is on for the project. Allow it, or use `GCP_SA_KEY_FILE`.
 
-The account you deploy with needs enough rights: `roles/container.admin`, `roles/dns.admin` and `roles/compute.networkAdmin` (or Owner). That's why `INFRA_GKE_KEY=admin` is the default.
+The account you deploy with needs enough rights: `roles/container.admin`, `roles/dns.admin` and `roles/compute.networkAdmin` (or broader). The infra repo's `crack-detection-deployer` has them.
 
 ### Override any setting for one run
 
@@ -196,7 +179,6 @@ GITHUB_FORM=auto npm run deploy:do                  # submit the "Run workflow" 
 E2E_UPLOAD=1 npm run deploy:gke                     # also upload a test image after the deploy
 GCP_NEW_KEY=1 npm run deploy:gke                    # create a fresh key for GCP_SA_ID in the console
 CLUSTER_NAME=crack-detection-2 npm run deploy:gke   # another cluster
-INFRA_GKE_KEY=app npm run deploy:gke                # deploy with the infra repo's app account key
 PROFILE=mahesh npm run deploy:do                    # another account (.env.mahesh + .env.mahesh.do)
 ```
 
@@ -213,7 +195,7 @@ Settings that affect the app checks:
 **Deploy on the cluster the infra repo just created (any cloud):**
 ```bash
 # infra repo (e2e/): credentials + cluster
-npm run all              # GKE   (or: aws:all | az:all | do:all)
+npm run gcp:all          # GKE   (or: aws:all | azure:all | do:all)
 
 # this folder: .env has INFRA_E2E_DIR; leave the cluster values in .env.<cloud> empty
 npm run deploy:gke       # (or: deploy:eks | deploy:aks | deploy:do)
@@ -233,8 +215,7 @@ npm run test:gke
 **Tear down:**
 ```bash
 npm run uninstall:eks    # EKS / AKS: remove the app (and its load balancer) first
-npm run dns:remove:do    # DigitalOcean: remove the domain's A record (the domain itself stays)
-# then in the infra repo: npm run cluster:destroy | aws:cluster:destroy | az:cluster:destroy | do:cluster:destroy
+# then in the infra repo: npm run gcp:cluster:destroy | aws:cluster:destroy | azure:cluster:destroy | do:cluster:destroy
 ```
 
 ---
@@ -251,7 +232,7 @@ Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pic
 | --- | --- |
 | `Missing settings for <cloud>: ...` | Add the listed variables to the file named next to each one (copy from its `.example`), or set `INFRA_E2E_DIR` in `.env`. |
 | `.env.<cloud> not found` | `cp .env.<cloud>.example .env.<cloud>` and edit it. |
-| `No key for <account> in .../output` (infra link) | Create the key in the infra repo first (`npm run main-sa`, or `npm run all` for the app account), or set `INFRA_GKE_KEY`. |
+| `No key for <account> in .../output` (infra link) | Create the key in the infra repo first: `npm run gcp:credentials`. |
 | `.env... sets DEPLOY` / `PROFILE` | Remove that line: the npm commands set it. |
 | `GitHub session expired or missing` | Run `npm run auth` and sign in. |
 | `Service account ... is not visible` | Check `GCP_SA_ID` / `GCP_PROJECT_ID`, and that your Google account can see the account. Or set `GCP_SA_KEY_FILE`. |

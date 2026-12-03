@@ -10,13 +10,12 @@ import type { Provider } from './env';
  * Set in e2e/.env (shared settings):
  *   INFRA_E2E_DIR=~/ClaudeProjects/ConcreteDetectionInfraProject/concrete-detection-infra/e2e
  *   INFRA_PROFILE=          # the PROFILE you used there (empty = default)
- *   INFRA_GKE_KEY=admin     # GKE: whose key to deploy with - admin (SA_ID) | app (APP_SA_NAME)
  *
  * It reads that repo's settings (.env + .env.<cloud>, or .env.<profile> + .env.<profile>.<cloud>)
  * and the credentials its tests saved in output/ (or output/<profile>/):
  *
- *   gke  .env.gcp     GCP_PROJECT_ID, CLUSTER_NAME, GCP_CLUSTER_ZONE, SA_ID / APP_SA_NAME
- *                     output/<account>-key.json.b64
+ *   gke  .env.gcp     GCP_PROJECT_ID, CLUSTER_NAME, GCP_CLUSTER_ZONE, SA_ID
+ *                     output/<SA_ID>-key.json.b64  (the cluster service account, npm run gcp:credentials)
  *   eks  .env.aws     AWS_CLUSTER_NAME, AWS_REGION          output/aws-credentials.json
  *   aks  .env.azure   AZ_CLUSTER_NAME, AZ_SUBSCRIPTION_ID, AZ_TENANT_ID, AZ_RESOURCE_GROUP
  *                                                           output/azure-credentials.json
@@ -86,23 +85,21 @@ export function readInfra(provider: Provider): InfraLink | null {
       set('GCP_PROJECT_ID', e('GCP_PROJECT_ID'), envName);
       set('CLUSTER_NAME', e('CLUSTER_NAME', 'crack-detection-cluster'), envName);
       set('GCP_CLUSTER_ZONE', e('GCP_CLUSTER_ZONE', 'us-central1-a'), envName);
-      // Which key: the admin account (Owner - covers DNS, static IP, cluster RBAC) or the app account.
-      const which = (process.env.INFRA_GKE_KEY ?? 'admin').trim().toLowerCase();
-      if (which !== 'admin' && which !== 'app') throw new Error(`INFRA_GKE_KEY=${which} - use admin or app.`);
-      const account = which === 'app' ? e('APP_SA_NAME', 'crack-detection-1') : e('SA_ID');
-      if (!account) {
-        throw new Error(`INFRA_GKE_KEY=admin but SA_ID is empty in ${envName}. Set SA_ID there, or INFRA_GKE_KEY=app.`);
-      }
+      // The infra repo's cluster service account (SA_ID, e.g. crack-detection-deployer) - the same one the
+      // cluster pipeline uses. Its roles (Kubernetes Engine Admin, Compute Admin, DNS Administrator, ...)
+      // cover the app deploy too. npm run gcp:credentials there writes output/<SA_ID>-key.json(.b64).
+      const account = e('SA_ID');
+      if (!account) throw new Error(`SA_ID is empty in ${envName}. Set it there (e.g. crack-detection-deployer) and run npm run gcp:credentials.`);
       const b64 = path.join(outputDir, `${account}-key.json.b64`);
       const json = path.join(outputDir, `${account}-key.json`);
       const keyFile = fs.existsSync(b64) ? b64 : fs.existsSync(json) ? json : '';
       if (!keyFile) {
         throw new Error(
-          `No key for ${account} in ${outputDir}. Create it in the infra repo first ` +
-            `(${which === 'app' ? 'npm run all / app-sa' : 'npm run main-sa'}${profile ? ` with PROFILE=${profile}` : ''}).`,
+          `No key for ${account} in ${outputDir}. Create it in the infra repo first: npm run gcp:credentials` +
+            `${profile ? ` (with PROFILE=${profile})` : ''}.`,
         );
       }
-      set('GCP_SA_KEY_FILE', keyFile, `output/ (${which} account ${account})`);
+      set('GCP_SA_KEY_FILE', keyFile, `output/ (service account ${account})`);
       break;
     }
     case 'eks': {
