@@ -16,6 +16,12 @@ import { DEPLOYED_URL_FILE } from '../lib/paths';
 
 test.skip(!deployCfg.enabled, 'Deploy runs only with DEPLOY=1 (npm run deploy)');
 
+// Close this step's Chrome window as soon as it succeeds (the run is followed to the end anyway).
+// A failed step keeps its window open, so you can see where it stopped.
+test.afterEach(async ({ page }, testInfo) => {
+  if (testInfo.status === testInfo.expectedStatus) await page.close().catch(() => {});
+});
+
 test(`${deployCfg.action} crack-detection on ${deployCfg.provider || '?'}`, async ({ page, request }) => {
   test.setTimeout(deployCfg.timeoutMs + deployCfg.appWaitMs + (deployCfg.manualForm ? deployCfg.manualWaitMs : 0) + 10 * 60_000);
 

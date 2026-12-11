@@ -3,6 +3,7 @@
   "private": true,
   "description": "Deploy the crack-detection app with the GitHub deploy workflows, and check the deployed app on each cloud's domain",
   "scripts": {
+    "use": "node scripts/use-profile.mjs",
     "browsers": "playwright install chromium",
     "auth": "DEPLOY=1 FORCE_AUTH=1 playwright test --project=setup",
     "deploy": "DEPLOY=1 playwright test",

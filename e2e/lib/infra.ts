@@ -1,25 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
-import type { Provider } from './env';
+import { PROFILE, infraProfiles, requireProfile, type Provider } from './env';
 
 /**
  * Link to the infra repo (EmpowerInnovate/concrete-detection-infra), so the app is deployed on the
  * cluster that repo's Playwright tests created - without copying its values by hand.
  *
- * Set in e2e/.env (shared settings):
+ * Set in e2e/.env (shared settings; .env.example already has it):
  *   INFRA_E2E_DIR=~/ClaudeProjects/ConcreteDetectionInfraProject/concrete-detection-infra/e2e
- *   INFRA_PROFILE=          # the PROFILE you used there (empty = default)
+ *   INFRA_PROFILE=          # empty = the same profile as this run (normally the right thing)
  *
- * It reads that repo's settings (.env + .env.<cloud>, or .env.<profile> + .env.<profile>.<cloud>)
- * and the credentials its tests saved in output/ (or output/<profile>/):
+ * It reads that repo's profile exactly as the infra tests do - .env.<profile> + .env.<profile>.<cloud> -
+ * and the credentials those tests saved in output/<profile>/:
  *
- *   gke  .env.gcp     GCP_PROJECT_ID, CLUSTER_NAME, GCP_CLUSTER_ZONE, SA_ID
- *                     output/<SA_ID>-key.json.b64  (the cluster service account, npm run gcp:credentials)
- *   eks  .env.aws     AWS_CLUSTER_NAME, AWS_REGION          output/aws-credentials.json
- *   aks  .env.azure   AZ_CLUSTER_NAME, AZ_SUBSCRIPTION_ID, AZ_TENANT_ID, AZ_RESOURCE_GROUP
- *                                                           output/azure-credentials.json
- *   do   .env.do      DO_CLUSTER_NAME                       output/do-credentials.json
+ *   gke  .env.<p>.gcp     GCP_PROJECT_ID, CLUSTER_NAME, GCP_CLUSTER_ZONE, SA_ID
+ *                         output/<p>/<SA_ID>-key.json.b64   (npm run gcp:credentials / gcp:all)
+ *   eks  .env.<p>.aws     AWS_CLUSTER_NAME, AWS_REGION      output/<p>/aws-credentials.json
+ *   aks  .env.<p>.azure   AZ_CLUSTER_NAME, AZ_SUBSCRIPTION_ID, AZ_TENANT_ID, AZ_RESOURCE_GROUP
+ *                                                           output/<p>/azure-credentials.json
+ *   do   .env.<p>.do      DO_CLUSTER_NAME                   output/<p>/do-credentials.json
  *
  * The variable names are the same in both repos. A value is only taken when the same variable is
  * empty (or missing) in this repo's settings, so anything you set here wins. Secrets are never printed.
@@ -45,6 +45,8 @@ function readJson(file: string): Record<string, string> {
 export interface InfraLink {
   dir: string;
   outputDir: string;
+  /** Infra profile read. */
+  profile: string;
   /** Helm-repo variable -> value taken from the infra repo. */
   values: Record<string, string>;
   /** Helm-repo variables whose values are secret (never printed). */
@@ -62,11 +64,41 @@ export function readInfra(provider: Provider): InfraLink | null {
     throw new Error(`INFRA_E2E_DIR=${raw}: not the infra repo's e2e folder (no package.json in ${dir}).`);
   }
 
-  const profile = (process.env.INFRA_PROFILE ?? '').trim();
-  const base = profile ? `.env.${profile}` : '.env';
-  const envFile = path.join(dir, `${base}.${CLOUD_FILE[provider]}`);
+  // Same account on both sides: the infra profile is this run's profile (PROFILE= or the infra repo's
+  // npm run use). INFRA_PROFILE only links differently named profiles.
+  const profile = ((process.env.INFRA_PROFILE ?? '').trim() || PROFILE).trim();
+  if (!profile) {
+    requireProfile(); // throws with the list of profiles
+  }
+  const cloud = CLOUD_FILE[provider];
+  const cloudCmd = cloud === 'gcp' ? 'gcp' : cloud;
+  const base = `.env.${profile}`;
+  const envFile = path.join(dir, `${base}.${cloud}`);
   const env = { ...readEnv(path.join(dir, base)), ...readEnv(envFile) };
   const outputDir = path.join(dir, 'output', profile);
+  const infraCmd = (cmd: string) => `PROFILE=${profile} npm run ${cmd}`;
+  if (!infraProfiles(dir).includes(profile)) {
+    const known = infraProfiles(dir);
+    throw new Error(
+      `The infra repo has no profile "${profile}" (${dir}).` +
+        (known.length ? ` Its profiles: ${known.join(', ')}.` : '') +
+        ` Create it there first (see its e2e/PROFILES.md), then: ${infraCmd(`${cloudCmd}:all`)}`,
+    );
+  }
+  if (!fs.existsSync(envFile)) {
+    throw new Error(
+      `Profile "${profile}" has no ${cloud.toUpperCase()} cluster in the infra repo yet (${base}.${cloud} is missing there). ` +
+        `Create the account's credentials and cluster first, in the infra repo: ${infraCmd(`${cloudCmd}:all`)}`,
+    );
+  }
+  /** Credentials file the infra repo saved for this account; a missing one would deploy with another account's secrets. */
+  const creds = (file: string, cmd: string) => {
+    const full = path.join(outputDir, file);
+    if (!fs.existsSync(full)) {
+      throw new Error(`No ${file} in ${outputDir}. Create the credentials in the infra repo first: ${infraCmd(cmd)}`);
+    }
+    return readJson(full);
+  };
   const e = (k: string, fallback = '') => (env[k] ?? '').trim() || fallback;
 
   const values: Record<string, string> = {};
@@ -89,47 +121,47 @@ export function readInfra(provider: Provider): InfraLink | null {
       // cluster pipeline uses. Its roles (Kubernetes Engine Admin, Compute Admin, DNS Administrator, ...)
       // cover the app deploy too. npm run gcp:credentials there writes output/<SA_ID>-key.json(.b64).
       const account = e('SA_ID');
-      if (!account) throw new Error(`SA_ID is empty in ${envName}. Set it there (e.g. crack-detection-deployer) and run npm run gcp:credentials.`);
+      if (!account) throw new Error(`SA_ID is empty in ${envName}. Set it there (e.g. crack-detection-deployer) and run ${infraCmd('gcp:credentials')}.`);
       const b64 = path.join(outputDir, `${account}-key.json.b64`);
       const json = path.join(outputDir, `${account}-key.json`);
       const keyFile = fs.existsSync(b64) ? b64 : fs.existsSync(json) ? json : '';
       if (!keyFile) {
         throw new Error(
-          `No key for ${account} in ${outputDir}. Create it in the infra repo first: npm run gcp:credentials` +
-            `${profile ? ` (with PROFILE=${profile})` : ''}.`,
+          `No key for ${account} in ${outputDir}. Create it in the infra repo first: ${infraCmd('gcp:credentials')}`,
         );
       }
-      set('GCP_SA_KEY_FILE', keyFile, `output/ (service account ${account})`);
+      set('GCP_SA_KEY_FILE', keyFile, `output/${profile}/ (service account ${account})`);
       break;
     }
     case 'eks': {
       set('AWS_CLUSTER_NAME', e('AWS_CLUSTER_NAME', 'crack-detection-cluster'), envName);
-      set('AWS_REGION', e('AWS_REGION', 'us-east-1'), envName);
-      const c = readJson(path.join(outputDir, 'aws-credentials.json'));
-      set('AWS_ACCESS_KEY_ID', c.accessKeyId, `output/aws-credentials.json (IAM user ${c.userName ?? '?'})`, true);
-      set('AWS_SECRET_ACCESS_KEY', c.secretAccessKey, 'output/aws-credentials.json', true);
+      const c = creds('aws-credentials.json', 'aws:credentials');
+      set('AWS_REGION', e('AWS_REGION') || c.region || 'us-east-1', envName);
+      set('AWS_ACCESS_KEY_ID', c.accessKeyId,
+        `output/${profile}/aws-credentials.json (IAM user ${c.userName ?? '?'}${c.accountId ? `, account ${c.accountId}` : ''})`, true);
+      set('AWS_SECRET_ACCESS_KEY', c.secretAccessKey, `output/${profile}/aws-credentials.json`, true);
       break;
     }
     case 'aks': {
-      const c = readJson(path.join(outputDir, 'azure-credentials.json'));
+      const c = creds('azure-credentials.json', 'azure:credentials');
       const cluster = e('AZ_CLUSTER_NAME', 'crack-detection-cluster');
       set('AZ_CLUSTER_NAME', cluster, envName);
       set('AZ_SUBSCRIPTION_ID', e('AZ_SUBSCRIPTION_ID') || c.subscriptionId, envName);
       set('AZ_TENANT_ID', e('AZ_TENANT_ID') || c.tenantId, envName);
-      set('AZ_CLIENT_ID', c.clientId, `output/azure-credentials.json (${c.appName ?? 'service principal'})`, true);
-      set('AZ_CLIENT_SECRET', c.clientSecret, 'output/azure-credentials.json', true);
+      set('AZ_CLIENT_ID', c.clientId, `output/${profile}/azure-credentials.json (${c.appName ?? 'service principal'}, subscription ${c.subscriptionId ?? '?'})`, true);
+      set('AZ_CLIENT_SECRET', c.clientSecret, `output/${profile}/azure-credentials.json`, true);
       // The infra pipeline creates "<cluster>-rg" when AZ_RESOURCE_GROUP is empty.
       set('AZ_RESOURCE_GROUP', e('AZ_RESOURCE_GROUP', `${cluster}-rg`), envName);
       break;
     }
     case 'do': {
       set('DO_CLUSTER_NAME', e('DO_CLUSTER_NAME', 'crack-detection-cluster'), envName);
-      const c = readJson(path.join(outputDir, 'do-credentials.json'));
-      set('DO_TOKEN', c.token, `output/do-credentials.json (${c.tokenName ?? 'API token'})`, true);
+      const c = creds('do-credentials.json', 'do:credentials');
+      set('DO_TOKEN', c.token, `output/${profile}/do-credentials.json (${c.tokenName ?? 'API token'})`, true);
       break;
     }
   }
-  return { dir, outputDir, values, secret, source };
+  return { dir, outputDir, profile, values, secret, source };
 }
 
 /**
@@ -142,7 +174,7 @@ export function applyInfra(provider: Provider): string[] {
   // Playwright loads the settings in its main process and again in each worker (which inherits the
   // main process's environment) - remember which values came from the infra repo for the log.
   const filled = new Set((process.env.INFRA_FILLED ?? '').split(',').filter(Boolean));
-  const lines = [`Infra repo: ${link.dir}${process.env.INFRA_PROFILE ? ` (profile ${process.env.INFRA_PROFILE})` : ''}`];
+  const lines = [`Infra repo: ${link.dir}  (profile ${link.profile}: .env.${link.profile}.*, output/${link.profile}/)`];
   for (const [name, value] of Object.entries(link.values)) {
     if ((process.env[name] ?? '').trim() && !filled.has(name)) {
       lines.push(`  ${name}: set in this repo's settings (infra value not used)`);

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { CLOUD_OF, ENV_FILE, PROVIDERS, cloudEnvFile, currentProvider, loadEnv, type Provider } from './env';
+import { CLOUD_OF, ENV_FILE, PROVIDERS, cloudEnvFile, currentProvider, loadEnv, profileBanner, requireProfile, IGNORED_ACCOUNT_KEYS, PROFILE, type Provider } from './env';
 import { applyInfra } from './infra';
 import { GCP_KEY_CHOICE_FILE } from './paths';
 
@@ -68,7 +68,7 @@ const NEEDS: Record<Provider, { required: string[]; present: string[] }> = {
   gke: { required: ['GCP_PROJECT_ID', 'GCP_CLUSTER_ZONE'], present: [] },
   eks: { required: ['AWS_REGION', 'BUILD_IMAGES'], present: ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'] },
   aks: {
-    required: ['AZ_SUBSCRIPTION_ID', 'AZ_TENANT_ID', 'AZ_DNS_LABEL', 'BUILD_IMAGES'],
+    required: ['AZ_SUBSCRIPTION_ID', 'AZ_TENANT_ID', 'BUILD_IMAGES'],
     present: ['AZ_CLIENT_ID', 'AZ_CLIENT_SECRET', 'AZ_RESOURCE_GROUP'],
   },
   do: { required: ['DO_TOKEN'], present: ['DNS_DO_TOKEN'] },
@@ -83,12 +83,21 @@ export function loadProviderConfig() {
       `No cloud chosen: use npm run deploy:gke | deploy:eks | deploy:aks | deploy:do, or set DEPLOY_PROVIDER=${PROVIDERS.join('|')} in ${path.basename(ENV_FILE)}.`,
     );
   }
+  const bar = '='.repeat(72);
+  console.log(`\n${bar}\n${profileBanner(provider).map((l) => `  ${l}`).join('\n')}\n${bar}`);
+  requireProfile();
+  if (IGNORED_ACCOUNT_KEYS.length) {
+    console.log(
+      `Ignored (account values come from profile "${PROFILE}"; set them in .env.${PROFILE}.${CLOUD_OF[provider]} to override):\n` +
+        IGNORED_ACCOUNT_KEYS.map((k) => `  ${k}`).join('\n'),
+    );
+  }
   if (infraError) throw infraError;
   if (infraLog.length) console.log(infraLog.join('\n'));
 
-  const cloudFile = path.basename(cloudEnvFile(provider));
-  if (!fs.existsSync(cloudEnvFile(provider))) {
-    throw new Error(`${cloudFile} not found. Create it with:  cp .env.${CLOUD_OF[provider]}.example ${cloudFile}  (then edit it)`);
+  const cloudFile = path.basename(cloudEnvFile(provider)) || `.env.${CLOUD_OF[provider]}`;
+  if (!cloudEnvFile(provider)) {
+    throw new Error(`No ${CLOUD_OF[provider]} settings: .env.${CLOUD_OF[provider]}.example is missing too. Restore it from git.`);
   }
 
   // GCP_SA_KEY_FILE must be a file path; an account ID there is a common mix-up with GCP_SA_ID.
@@ -164,6 +173,26 @@ function gcpKeyBase64(): string {
   return b64;
 }
 
+/** The value .env.azure.example used to ship; it is taken in one Azure account, so it counts as "auto". */
+const OLD_DEFAULT_DNS_LABEL = 'crack-detection-mahesh';
+
+/**
+ * Azure DNS label for the ingress IP (<label>.<region>.cloudapp.azure.com). These names are unique across
+ * ALL of Azure per region and stay reserved for a while after deletion, so a fixed label works in only one
+ * account. Empty / "auto" (or the old fixed default) = <cluster>-<first 8 of the subscription ID>: the same
+ * label on every redeploy in one account, a different one in every other account. Any other value is used as is.
+ */
+export function azureDnsLabel(clusterName: string): string {
+  const set = val('AZ_DNS_LABEL').toLowerCase();
+  if (set && set !== 'auto' && set !== OLD_DEFAULT_DNS_LABEL) return set;
+  const sub = val('AZ_SUBSCRIPTION_ID').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
+  const base = clusterName.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+  let label = `${base.slice(0, 63 - sub.length - 1)}-${sub}`.replace(/-+$/, '');
+  if (!/^[a-z]/.test(label)) label = `c${label}`.slice(0, 63);
+  console.log(`Azure DNS label: ${label} (from the cluster name and subscription - unique per account)`);
+  return label;
+}
+
 /**
  * Inputs for the "Run workflow" form, by input id (from .github/workflows/MAHESH_DEPLOY-*.yaml),
  * and which of them are secret (only their length is ever logged).
@@ -209,7 +238,7 @@ export function workflowInputs(c: ReturnType<typeof loadProviderConfig>): { inpu
           aks_cluster_name: c.clusterName,
           aks_resource_group: val('AZ_RESOURCE_GROUP'),
           build_images: val('BUILD_IMAGES'),
-          dns_label: val('AZ_DNS_LABEL'),
+          dns_label: azureDnsLabel(c.clusterName),
           ...common,
         },
         secret: ['azure_client_secret'],

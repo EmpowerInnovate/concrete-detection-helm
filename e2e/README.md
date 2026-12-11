@@ -15,8 +15,7 @@ The cluster itself comes from the infra repo (`concrete-detection-infra`). This 
 cd e2e
 npm ci                   # install Playwright + dependencies
 npm run browsers         # download the Chromium build Playwright uses
-cp .env.example .env            # shared settings + link to the infra repo (section 4)
-cp .env.gcp.example .env.gcp    # and/or .env.aws, .env.azure, .env.do - one per cloud you deploy to
+npm run use                     # the active account profile, shared with the infra repo (section 4)
 npm run auth                    # sign in to GitHub once (a Chrome window opens)
 ```
 
@@ -145,9 +144,45 @@ Set `INFRA_E2E_DIR` in `.env` to the infra repo's `e2e` folder (it's in `.env.ex
 - **GKE key:** the infra repo's single cluster service account (`SA_ID`, e.g. `crack-detection-deployer`). Its roles (Kubernetes Engine Admin, Compute Admin, Service Account User, Storage Admin, DNS Administrator) cover the app deploy as well. With `NEW_KEY=true` there, every `npm run gcp:credentials` writes a fresh key, and this repo always reads the current one.
 - **Credentials don't exist yet:** create them in the infra repo first (`npm run gcp:credentials`, `aws:credentials`, `az:credentials` or `do:credentials`). The deploy stops and tells you which command to run.
 
-### Profiles (several accounts)
+### Accounts (profiles), shared with the infra repo
 
-`PROFILE=mahesh npm run deploy:gke` reads `.env.mahesh` + `.env.mahesh.gcp`. That profile's Google sign-in goes in `.auth/mahesh/` and its keys in `.secrets/mahesh/`, while the GitHub sign-in is shared. Create the files with `cp .env.example .env.mahesh && cp .env.gcp.example .env.mahesh.gcp`. To use the matching infra profile, set `INFRA_PROFILE=mahesh` in `.env.mahesh`.
+The account works exactly as in the infra repo (see its `e2e/PROFILES.md`): one **profile** = one set of cloud accounts (`piyush`, `mahesh`, …). Both repos use the **same active profile**, so the app is always deployed to the cluster that profile's infra run created, with that profile's keys and secrets.
+
+```bash
+npm run use               # show the active profile and which clouds each profile has
+npm run use mahesh        # switch - in this repo or the infra repo, it switches both
+npm run deploy:aks        # Mahesh's AKS cluster, Mahesh's service principal
+PROFILE=piyush npm run deploy:eks   # one command on another account, without switching
+```
+
+A typical new account, start to finish:
+
+```bash
+# infra repo (e2e/): settings files for the new profile, then credentials + cluster
+npm run use mahesh
+npm run azure:all
+
+# this repo (e2e/): nothing to copy or edit
+npm run deploy:aks
+```
+
+Every deploy starts with a banner showing the account and the files used:
+
+```
+========================================================================
+  ACCOUNT PROFILE: mahesh   (chosen by infra e2e/.profile (npm run use))
+  Settings: .env.example + .env.azure.example
+========================================================================
+Infra repo: …/concrete-detection-infra/e2e  (profile mahesh: .env.mahesh.*, output/mahesh/)
+  AZ_CLUSTER_NAME = crack-detection-cluster   <- infra .env.mahesh.azure
+  AZ_CLIENT_ID = (hidden)   <- infra output/mahesh/azure-credentials.json (crack-detection-aks-sp, subscription …)
+```
+
+- **No guessing:** with no profile chosen, or a profile that has no cluster or credentials for that cloud in the infra repo, the run stops before touching GitHub and prints the exact infra command to run (e.g. `PROFILE=mahesh npm run aws:all`).
+- **Nothing to rename per account:** names that must be unique across a whole cloud are derived from the account. The AKS ingress name is `<cluster>-<first 8 of the subscription ID>.<region>.cloudapp.azure.com`; the infra repo does the same for its state buckets and storage accounts.
+- **Your own settings stay optional:** `.env.<profile>.<cloud>` or `.env.<cloud>` override the templates (e.g. another `DOMAIN`), and anything set there wins over the infra values.
+- **A domain can point to one account at a time.** That's DNS itself, not these tests. With `DOMAIN` set, the account you deploy to creates its own DNS zone, and the domain only works once the registrar (Hostinger) points to that zone. For another account either move the nameservers or deploy with `DOMAIN=` (served on the cloud's own name, with a valid certificate).
+- **Teardown per account:** `npm run uninstall:aks` (or `uninstall:eks`) here, then `npm run azure:cluster:destroy` (or `aws:cluster:destroy`) in the infra repo, with the same active profile.
 
 ### GKE: where the service account key comes from
 
@@ -231,7 +266,8 @@ Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pic
 | Symptom | Fix |
 | --- | --- |
 | `Missing settings for <cloud>: ...` | Add the listed variables to the file named next to each one (copy from its `.example`), or set `INFRA_E2E_DIR` in `.env`. |
-| `.env.<cloud> not found` | `cp .env.<cloud>.example .env.<cloud>` and edit it. |
+| `No account profile chosen` | `npm run use <profile>` (here or in the infra repo), or `PROFILE=<name> npm run ...`. |
+| `The infra repo has no profile ...` / `has no AWS cluster ...` / `No ...-credentials.json` | Run the infra command the message prints, with the same profile. |
 | `No key for <account> in .../output` (infra link) | Create the key in the infra repo first: `npm run gcp:credentials`. |
 | `.env... sets DEPLOY` / `PROFILE` | Remove that line: the npm commands set it. |
 | `GitHub session expired or missing` | Run `npm run auth` and sign in. |

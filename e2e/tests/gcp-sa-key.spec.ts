@@ -21,6 +21,12 @@ import { GCP_KEY_CHOICE_FILE, SECRETS_DIR } from '../lib/paths';
 
 test.skip(process.env.DEPLOY !== '1' || !consoleKeyWanted(), 'Only for GKE deploys with GCP_SA_ID set');
 
+// Close this step's Chrome window as soon as it succeeds (the run is followed to the end anyway).
+// A failed step keeps its window open, so you can see where it stopped.
+test.afterEach(async ({ page }, testInfo) => {
+  if (testInfo.status === testInfo.expectedStatus) await page.close().catch(() => {});
+});
+
 test('get the app service account key from the Cloud Console', async ({ page }) => {
   test.setTimeout(5 * 60_000);
   const projectId = (process.env.GCP_PROJECT_ID ?? '').trim();

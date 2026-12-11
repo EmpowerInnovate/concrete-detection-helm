@@ -1,6 +1,6 @@
 import { defineConfig, devices, type PlaywrightTestProject } from '@playwright/test';
 import fs from 'node:fs';
-import { CLOUD_OF, currentProvider, loadEnv, readCloud, type Provider } from './lib/env';
+import { CLOUD_OF, cloudEnvFile, currentProvider, loadEnv, readCloud, type Provider } from './lib/env';
 import { DEPLOYED_URL_FILE, GCP_AUTH_FILE, GITHUB_AUTH_FILE } from './lib/paths';
 
 // Shared .env + this run's cloud file (.env.gcp / .env.aws / .env.azure / .env.do), see lib/env.ts.
@@ -23,6 +23,8 @@ const CI_DOMAINS: Record<Provider, string> = {
   do: 'crackdetectiondo.online',
 };
 const domainOf = (p: Provider) => {
+  // Only a real settings file counts here; with just the .example templates (CI) keep the CI domains.
+  if (cloudEnvFile(p).endsWith('.example')) return CI_DOMAINS[p];
   const file = readCloud(p);
   return ('DOMAIN' in file ? file.DOMAIN : CI_DOMAINS[p]).trim();
 };
