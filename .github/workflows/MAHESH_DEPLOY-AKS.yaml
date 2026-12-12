@@ -281,7 +281,28 @@ jobs:
           --set controller.service.annotations."service\.beta\.kubernetes\.io/azure-load-balancer-health-probe-request-path"=/healthz \
           --set-string controller.service.annotations."service\.beta\.kubernetes\.io/azure-dns-label-name"="$DNS_LABEL" \
           --set controller.service.externalTrafficPolicy=Local \
-          --wait --timeout 10m
+          --wait --timeout 10m || {
+          # Helm only says "context deadline exceeded". Show why the controller or its load balancer is not ready.
+          echo "::group::ingress-nginx diagnostics"
+          kubectl get nodes -o wide || true
+          kubectl get pods,svc -n ingress-nginx -o wide || true
+          EVENTS=$(kubectl describe svc ingress-nginx-controller -n ingress-nginx 2>/dev/null | sed -n '/Events:/,$p')
+          echo "$EVENTS"
+          kubectl get events -n ingress-nginx --sort-by=.lastTimestamp 2>/dev/null | tail -n 30 || true
+          echo "::endgroup::"
+          if grep -q "DnsRecordIsReserved" <<<"$EVENTS"; then
+            echo "::error::Azure DNS label '$DNS_LABEL' is reserved in this region (used before, maybe by another account). Run again with another dns_label, e.g. '$DNS_LABEL-2'."
+          elif grep -q "DnsRecordInUse\|already in use" <<<"$EVENTS"; then
+            echo "::error::Azure DNS label '$DNS_LABEL' is in use by another public IP in this region. Run again with another dns_label."
+          elif grep -qi "quota\|PublicIPCountLimit\|LimitExceeded" <<<"$EVENTS"; then
+            echo "::error::Azure refused the load balancer IP because of a quota limit in this subscription (see events above)."
+          elif grep -qi "AuthorizationFailed\|LinkedAuthorizationFailed" <<<"$EVENTS"; then
+            echo "::error::The AKS cluster identity is not allowed to create the load balancer IP (see events above)."
+          else
+            echo "::error::ingress-nginx did not become ready in 10 minutes. See the diagnostics above (pods Pending = not enough nodes/CPU; service <pending> = load balancer IP not created)."
+          fi
+          exit 1
+        }
         kubectl get svc ingress-nginx-controller -n ingress-nginx
 
         IP=""
