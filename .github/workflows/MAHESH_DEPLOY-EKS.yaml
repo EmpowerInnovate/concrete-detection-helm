@@ -375,7 +375,9 @@ jobs:
           echo "$EVENTS"
           kubectl get events -n ingress-nginx --sort-by=.lastTimestamp 2>/dev/null | tail -n 30 || true
           echo "::endgroup::"
-          if grep -qi "CreateServiceLinkedRole" <<<"$EVENTS"; then
+          if grep -qi "OperationNotPermitted\|does not support creating load balancers" <<<"$EVENTS"; then
+            echo "::error::AWS has blocked load balancers on this AWS account (OperationNotPermitted - common on new or free-plan accounts). Only AWS can lift it: open a case in AWS Support Center under 'Account and billing' asking to enable Elastic Load Balancing (make sure the account is fully activated with a payment method / on a paid plan). Nothing in the cluster or pipeline can fix this."
+          elif grep -qi "CreateServiceLinkedRole" <<<"$EVENTS"; then
             echo "::error::The cluster may not create the ELB service-linked role in this AWS account. Run once: aws iam create-service-linked-role --aws-service-name elasticloadbalancing.amazonaws.com - then re-run."
           elif grep -qi "suitable subnets\|no subnets\|could not find any suitable" <<<"$EVENTS"; then
             echo "::error::No public subnets are tagged for load balancers. Tag the cluster's public subnets with kubernetes.io/role/elb=1 (the infra repo should do this), then re-run."
