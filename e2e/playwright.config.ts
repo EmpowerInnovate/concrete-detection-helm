@@ -19,9 +19,9 @@ const tlsMode = (process.env.TLS_MODE ?? 'letsencrypt').trim();
 // ---------------------------------------------------------------------------------------------
 const CI_DOMAINS: Record<Provider, string> = {
   gke: '',
-  eks: 'crackdetectioneks.online',
-  aks: 'crackdetectionaks.online',
-  do: 'crackdetectiondo.online',
+  eks: '',
+  aks: '',
+  do: '',
 };
 const domainOf = (p: Provider) => {
   // Only a real settings file counts here; with just the .example templates (CI) keep the CI domains.

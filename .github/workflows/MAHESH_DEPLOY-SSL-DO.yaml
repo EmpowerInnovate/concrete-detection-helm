@@ -2,7 +2,8 @@ name: Mahesh-DO-SSL-deploy crack detection
 
 # Triggered manually from the GitHub Actions tab.
 # Deploys the crack-detection app to a DOKS cluster behind an ingress-nginx controller.
-# The app is served on https://crackdetectiondo.online/ by default (the "domain" input).
+# Without a domain (the default) the app is served on https://<ip-with-dashes>.sslip.io/; set the
+# "domain" input to serve it on your own domain instead.
 # The domain is hosted in DigitalOcean DNS in ONE fixed account, the "DNS home" (dns_do_token).
 # The cluster can be in any account (do_token): only the A record (@) in the DNS home is changed,
 # never the domain itself, so the name servers at the registrar never change. (A domain can be
@@ -57,7 +58,7 @@ on:
       domain:
         description: "Domain in DigitalOcean DNS (added if missing); its A record (@) is pointed at the load balancer IP. Clear it to use <ip>.sslip.io"
         required: false
-        default: "crackdetectiondo.online"
+        default: ""
         type: string
       tls_mode:
         description: "SSL certificate source"

@@ -3,14 +3,14 @@ name: Mahesh-AKS-deploy crack detection
 # Triggered manually from the GitHub Actions tab.
 # Deploys the crack-detection app to an AKS cluster created by the
 # "Deploy Kubernetes Cluster" workflow in concrete-detection-infra.
-# The app is exposed through an ingress-nginx controller whose public IP gets a free
-# Azure DNS name: <dns_label>.<region>.cloudapp.azure.com. The bare IP keeps serving HTTP.
-# The app is served on https://crackdetectionaks.online/ by default (the "domain" input).
-# The domain is hosted in an Azure DNS zone in resource group crack-detection-dns-rg (created on
+# The app is exposed through an ingress-nginx controller with a public IP.
+# Without a domain (the default) it is served on https://<ip-with-dashes>.sslip.io/ (sslip.io
+# resolves that name to the IP, so no DNS setup is needed) - the same as the GKE, EKS and DO workflows.
+# With the "domain" input set, the domain is hosted in an Azure DNS zone in resource group crack-detection-dns-rg (created on
 # the first run if missing, and kept apart from the cluster so its name servers survive cluster
 # rebuilds); its A record is pointed at the ingress IP before the certificate is requested.
 # The registrar (Hostinger) must use that zone's name servers - the run fails and prints them
-# until it does. Clear the "domain" input to serve on <dns_label>.<region>.cloudapp.azure.com.
+# until it does.
 #
 # SSL (tls_mode):
 #   letsencrypt         - cert-manager + Let's Encrypt (trusted by all browsers, auto-renewed)
@@ -78,15 +78,10 @@ on:
         required: true
         default: "auto"
         type: string
-      dns_label:
-        description: "[Azure] DNS label for the ingress IP -> <label>.<region>.cloudapp.azure.com. auto = <cluster>-<first 8 of subscription id>, unique per account"
-        required: false
-        default: "auto"
-        type: string
       domain:
-        description: "Domain in Azure DNS (zone in crack-detection-dns-rg); its A record is pointed at the ingress IP. Clear it to use <dns_label>.<region>.cloudapp.azure.com"
+        description: "Domain in Azure DNS (zone in crack-detection-dns-rg); its A record is pointed at the ingress IP. Empty = <ip>.sslip.io"
         required: false
-        default: "crackdetectionaks.online"
+        default: ""
         type: string
       tls_mode:
         description: "SSL certificate source"
@@ -126,8 +121,7 @@ jobs:
         echo "  aks_resource_group   : ${{ github.event.inputs.aks_resource_group }}"
         echo "  build_images         : ${{ github.event.inputs.build_images }}"
         echo "  image_tag            : ${{ github.event.inputs.image_tag }}"
-        echo "  dns_label            : ${{ github.event.inputs.dns_label }}"
-        echo "  domain               : ${{ github.event.inputs.domain != '' && github.event.inputs.domain || '(blank -> <dns_label>.<region>.cloudapp.azure.com)' }}"
+        echo "  domain               : ${{ github.event.inputs.domain != '' && github.event.inputs.domain || '(blank -> <ip>.sslip.io)' }}"
         echo "  tls_mode             : ${{ github.event.inputs.tls_mode }}"
         echo "================================================"
 
@@ -228,8 +222,6 @@ jobs:
     - name: Configure kubectl for AKS
       id: aks
       env:
-        DNS_LABEL: ${{ github.event.inputs.dns_label }}
-        DOMAIN: ${{ github.event.inputs.domain }}
       run: |
         CLUSTER_NAME="${{ github.event.inputs.aks_cluster_name }}"
         RG="${{ github.event.inputs.aks_resource_group }}"
@@ -245,31 +237,8 @@ jobs:
         az aks get-credentials --resource-group "$RG" --name "$CLUSTER_NAME" --overwrite-existing --admin
         kubectl get nodes
 
-        # auto (or empty): a label of this account's own, so it can't collide with a label another
-        # account used before (Azure keeps used labels reserved per region, even after deletion).
-        DNS_LABEL="${DNS_LABEL,,}"
-        if [[ -z "$DNS_LABEL" || "$DNS_LABEL" == "auto" ]]; then
-          SUB=$(az account show --query id -o tsv | tr -cd 'a-z0-9' | cut -c1-8)
-          BASE=$(echo "${CLUSTER_NAME,,}" | tr -c 'a-z0-9-' '-' | sed 's/^[^a-z]*//; s/-*$//' | cut -c1-54)
-          DNS_LABEL="${BASE:-aks}-${SUB}"
-          echo "dns_label auto -> $DNS_LABEL"
-        fi
-        echo "dns_label=$DNS_LABEL" >> "$GITHUB_OUTPUT"
-        # Azure DNS labels: 3-63 chars, lowercase letters/digits/hyphens, start with a letter.
-        if [[ ! "$DNS_LABEL" =~ ^[a-z][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
-          echo "::error::Invalid dns_label '$DNS_LABEL' (use 3-63 lowercase letters, digits or hyphens, starting with a letter)"
-          exit 1
-        fi
         LOCATION=$(az aks show --resource-group "$RG" --name "$CLUSTER_NAME" --query location -o tsv)
-        AZURE_FQDN="${DNS_LABEL}.${LOCATION}.cloudapp.azure.com"
-        echo "Azure DNS name: $AZURE_FQDN"
-        echo "azure_fqdn=$AZURE_FQDN" >> "$GITHUB_OUTPUT"
         echo "location=$LOCATION" >> "$GITHUB_OUTPUT"
-        DOMAIN="${DOMAIN,,}"
-        FQDN="${DOMAIN%.}"
-        FQDN="${FQDN:-$AZURE_FQDN}"
-        echo "App domain: $FQDN"
-        echo "fqdn=$FQDN" >> "$GITHUB_OUTPUT"
 
     - name: Install Helm
       run: |
@@ -279,17 +248,14 @@ jobs:
       if: ${{ github.event.inputs.action == 'deploy' }}
       id: ingress
       env:
-        DNS_LABEL: ${{ steps.aks.outputs.dns_label }}
-        FQDN: ${{ steps.aks.outputs.azure_fqdn }}
+        DOMAIN: ${{ github.event.inputs.domain }}
       run: |
         helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
         helm repo update
         # Azure Load Balancer health probes must hit /healthz, otherwise the LB marks nodes unhealthy.
-        # azure-dns-label-name makes Azure publish <label>.<region>.cloudapp.azure.com for the LB IP.
         helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
           --namespace ingress-nginx --create-namespace \
           --set controller.service.annotations."service\.beta\.kubernetes\.io/azure-load-balancer-health-probe-request-path"=/healthz \
-          --set-string controller.service.annotations."service\.beta\.kubernetes\.io/azure-dns-label-name"="$DNS_LABEL" \
           --set controller.service.externalTrafficPolicy=Local \
           --wait --timeout 10m || {
           # Helm only says "context deadline exceeded". Show why the controller or its load balancer is not ready.
@@ -300,11 +266,7 @@ jobs:
           echo "$EVENTS"
           kubectl get events -n ingress-nginx --sort-by=.lastTimestamp 2>/dev/null | tail -n 30 || true
           echo "::endgroup::"
-          if grep -q "DnsRecordIsReserved" <<<"$EVENTS"; then
-            echo "::error::Azure DNS label '$DNS_LABEL' is reserved in this region (used before, maybe by another account). Run again with dns_label 'auto' (a label of this account's own) or another value, e.g. '$DNS_LABEL-2'."
-          elif grep -q "DnsRecordInUse\|already in use" <<<"$EVENTS"; then
-            echo "::error::Azure DNS label '$DNS_LABEL' is in use by another public IP in this region. Run again with another dns_label."
-          elif grep -qi "quota\|PublicIPCountLimit\|LimitExceeded" <<<"$EVENTS"; then
+          if grep -qi "quota\|PublicIPCountLimit\|LimitExceeded" <<<"$EVENTS"; then
             echo "::error::Azure refused the load balancer IP because of a quota limit in this subscription (see events above)."
           elif grep -qi "AuthorizationFailed\|LinkedAuthorizationFailed" <<<"$EVENTS"; then
             echo "::error::The AKS cluster identity is not allowed to create the load balancer IP (see events above)."
@@ -330,21 +292,13 @@ jobs:
         echo "Ingress public IP: $IP"
         echo "ip=$IP" >> "$GITHUB_OUTPUT"
 
-        # Without a domain, Let's Encrypt validates over the Azure name, so it must resolve before the
-        # certificate is requested. A custom domain is pointed at the IP in the next step instead.
-        [[ -n "${{ github.event.inputs.domain }}" ]] && exit 0
-        for i in {1..60}; do
-          RESOLVED=$(dig +short "$FQDN" @1.1.1.1 | tail -n 1)
-          if [[ "$RESOLVED" == "$IP" ]]; then
-            echo "DNS ready: $FQDN -> $IP"
-            exit 0
-          fi
-          echo "Waiting for $FQDN to resolve to $IP (got '${RESOLVED:-nothing}')... (attempt $i/60)"
-          sleep 10
-        done
-        echo "::error::$FQDN does not resolve to $IP. The DNS label may already be taken in this region - try another dns_label."
-        kubectl describe svc ingress-nginx-controller -n ingress-nginx | sed -n '/Events:/,$p' || true
-        exit 1
+        # Without a domain the app is served on <ip-with-dashes>.sslip.io: sslip.io answers that name
+        # with the IP itself, so no DNS record, label or zone is needed (same as GKE, EKS and DO).
+        DOMAIN="${DOMAIN,,}"
+        DOMAIN="${DOMAIN%.}"
+        FQDN="${DOMAIN:-${IP//./-}.sslip.io}"
+        echo "App domain: $FQDN"
+        echo "fqdn=$FQDN" >> "$GITHUB_OUTPUT"
 
     # DNS must point at the IP before cert-manager requests the certificate:
     # Let's Encrypt validates by fetching http://<domain>/.well-known/acme-challenge/...
@@ -352,7 +306,7 @@ jobs:
       if: ${{ github.event.inputs.action == 'deploy' && github.event.inputs.domain != '' }}
       env:
         IP: ${{ steps.ingress.outputs.ip }}
-        DOMAIN: ${{ steps.aks.outputs.fqdn }}
+        DOMAIN: ${{ steps.ingress.outputs.fqdn }}
         LOCATION: ${{ steps.aks.outputs.location }}
         TTL: 300
       run: |
@@ -453,7 +407,7 @@ jobs:
       env:
         TLS_CERT: ${{ secrets.AKS_TLS_CERT }}
         TLS_KEY: ${{ secrets.AKS_TLS_KEY }}
-        FQDN: ${{ steps.aks.outputs.fqdn }}
+        FQDN: ${{ steps.ingress.outputs.fqdn }}
       run: |
         if [[ -z "$TLS_CERT" || -z "$TLS_KEY" ]]; then
           echo "::error::tls_mode=mkcert needs repository secrets AKS_TLS_CERT and AKS_TLS_KEY (PEM contents of: mkcert $FQDN)"
@@ -473,7 +427,7 @@ jobs:
     - name: Deploy Application using Helm on AKS
       if: ${{ github.event.inputs.action == 'deploy' }}
       env:
-        FQDN: ${{ steps.aks.outputs.fqdn }}
+        FQDN: ${{ steps.ingress.outputs.fqdn }}
       run: |
         helm upgrade --install nfs-server ./nfsserverChart
         kubectl rollout status deployment nfs-server-depl --timeout=180s
@@ -541,7 +495,7 @@ jobs:
       if: ${{ github.event.inputs.action == 'deploy' }}
       env:
         IP: ${{ steps.ingress.outputs.ip }}
-        FQDN: ${{ steps.aks.outputs.fqdn }}
+        FQDN: ${{ steps.ingress.outputs.fqdn }}
         TAG: ${{ steps.resolve_tag.outputs.tag }}
       run: |
         if [[ "$TLS_MODE" == "none" ]]; then
@@ -582,7 +536,6 @@ jobs:
         echo "  Gallery URL : $BASE/"
         echo "  Upload URL  : $BASE/upload"
         echo "  (plain IP)  : http://$IP/"
-        echo "  (Azure name): http://${{ steps.aks.outputs.azure_fqdn }}/"
         echo "================================================"
         {
           echo "### Crack detection deployed to AKS"

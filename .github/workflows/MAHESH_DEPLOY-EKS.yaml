@@ -4,7 +4,8 @@ name: Mahesh-EKS-deploy crack detection
 # Deploys the crack-detection app to an EKS cluster created by the
 # "Deploy Kubernetes Cluster" workflow (provider = aws) in concrete-detection-infra.
 # The app is exposed through an ingress-nginx controller behind an AWS Network Load Balancer.
-# The app is served on https://crackdetectioneks.online/ by default (the "domain" input).
+# Without a domain (the default) the app is served on https://<ip-with-dashes>.sslip.io/; set the
+# "domain" input to serve it on your own domain instead.
 # The domain is hosted in a Route 53 public hosted zone (created on the first run if missing);
 # an alias A record is pointed at the NLB before the certificate is requested. The registrar
 # (Hostinger) must use that zone's name servers - the run fails and prints them until it does.
@@ -76,7 +77,7 @@ on:
       domain:
         description: "Domain in a Route 53 hosted zone; an alias A record is pointed at the NLB. Clear it to use <nlb-ip>.sslip.io"
         required: false
-        default: "crackdetectioneks.online"
+        default: ""
         type: string
       tls_mode:
         description: "SSL certificate source"

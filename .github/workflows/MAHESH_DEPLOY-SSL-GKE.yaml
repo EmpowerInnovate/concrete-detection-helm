@@ -3,7 +3,8 @@ name: Mahesh-GKE-SSL-deploy crack detection
 # Triggered manually from the GitHub Actions tab.
 # Deploys the crack-detection app to a GKE cluster behind an ingress-nginx controller that
 # listens on a reserved regional static IP (concrete-detection-nginx-ip), so the IP survives redeploys.
-# The app is served on https://maheshconcretegallery.online/ by default (the "domain" input).
+# Without a domain (the default) the app is served on https://<ip-with-dashes>.sslip.io/; set the
+# "domain" input to serve it on your own domain instead.
 # The domain is hosted in the Cloud DNS zone that contains it (created on the first run if missing;
 # its nameservers must then be set at the registrar); its A record is pointed at the
 # static IP before the certificate is requested.
@@ -49,7 +50,7 @@ on:
       domain:
         description: "Domain; its A record (in the Cloud DNS zone that contains it, created if missing) is pointed at the static IP. Clear it to use <ip>.sslip.io"
         required: false
-        default: "maheshconcretegallery.online"
+        default: ""
         type: string
       tls_mode:
         description: "SSL certificate source"

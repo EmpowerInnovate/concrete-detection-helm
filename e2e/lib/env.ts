@@ -135,6 +135,8 @@ const ACCOUNT_KEYS = [
   'AWS_CLUSTER_NAME', 'AWS_REGION', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY',
   'AZ_CLUSTER_NAME', 'AZ_SUBSCRIPTION_ID', 'AZ_TENANT_ID', 'AZ_CLIENT_ID', 'AZ_CLIENT_SECRET', 'AZ_RESOURCE_GROUP',
   'DO_CLUSTER_NAME', 'DO_TOKEN',
+  // A domain lives in one account's DNS, so it is per account too: no domain = <ip>.sslip.io.
+  'DOMAIN', 'DNS_DO_TOKEN',
 ];
 /** Account values dropped from a shared .env.<cloud> this run (for the log). */
 export const IGNORED_ACCOUNT_KEYS: string[] = [];

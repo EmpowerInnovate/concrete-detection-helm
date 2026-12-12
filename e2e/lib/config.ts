@@ -71,7 +71,7 @@ const NEEDS: Record<Provider, { required: string[]; present: string[] }> = {
     required: ['AZ_SUBSCRIPTION_ID', 'AZ_TENANT_ID', 'BUILD_IMAGES'],
     present: ['AZ_CLIENT_ID', 'AZ_CLIENT_SECRET', 'AZ_RESOURCE_GROUP'],
   },
-  do: { required: ['DO_TOKEN'], present: ['DNS_DO_TOKEN'] },
+  do: { required: ['DO_TOKEN'], present: [] },
 };
 
 export const expandHome = (p: string) => p.replace(/^~(?=$|\/)/, process.env.HOME ?? '~');
@@ -115,8 +115,8 @@ export function loadProviderConfig() {
   const missing = [
     ...['GITHUB_REPO', 'IMAGE_TAG'].filter((n) => !val(n)).map((n) => `${n}  (${path.basename(ENV_FILE)})`),
     ...['DEPLOY_WORKFLOW_FILE', CLUSTER_VAR[provider], ...NEEDS[provider].required].filter((n) => !val(n)).map((n) => `${n}  (${cloudFile})`),
-    // The domain may be empty (= serve on <ip>.sslip.io), but it must be stated.
-    ...['DOMAIN', ...NEEDS[provider].present].filter((n) => !isSet(n)).map((n) => `${n}  (${cloudFile}, may be empty)`),
+    // DOMAIN is optional: empty or missing = serve on <ip>.sslip.io (every cloud).
+    ...NEEDS[provider].present.filter((n) => !isSet(n)).map((n) => `${n}  (${cloudFile}, may be empty)`),
     ...(provider === 'gke' && !val('GCP_SA_ID') && !val('GCP_SA_KEY_FILE')
       ? [`GCP_SA_ID or GCP_SA_KEY_FILE, or INFRA_E2E_DIR in ${path.basename(ENV_FILE)}  (${cloudFile})`]
       : []),
@@ -173,26 +173,6 @@ function gcpKeyBase64(): string {
   return b64;
 }
 
-/** The value .env.azure.example used to ship; it is taken in one Azure account, so it counts as "auto". */
-const OLD_DEFAULT_DNS_LABEL = 'crack-detection-mahesh';
-
-/**
- * Azure DNS label for the ingress IP (<label>.<region>.cloudapp.azure.com). These names are unique across
- * ALL of Azure per region and stay reserved for a while after deletion, so a fixed label works in only one
- * account. Empty / "auto" (or the old fixed default) = <cluster>-<first 8 of the subscription ID>: the same
- * label on every redeploy in one account, a different one in every other account. Any other value is used as is.
- */
-export function azureDnsLabel(clusterName: string): string {
-  const set = val('AZ_DNS_LABEL').toLowerCase();
-  if (set && set !== 'auto' && set !== OLD_DEFAULT_DNS_LABEL) return set;
-  const sub = val('AZ_SUBSCRIPTION_ID').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
-  const base = clusterName.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-  let label = `${base.slice(0, 63 - sub.length - 1)}-${sub}`.replace(/-+$/, '');
-  if (!/^[a-z]/.test(label)) label = `c${label}`.slice(0, 63);
-  console.log(`Azure DNS label: ${label} (from the cluster name and subscription - unique per account)`);
-  return label;
-}
-
 /**
  * Inputs for the "Run workflow" form, by input id (from .github/workflows/MAHESH_DEPLOY-*.yaml),
  * and which of them are secret (only their length is ever logged).
@@ -238,7 +218,6 @@ export function workflowInputs(c: ReturnType<typeof loadProviderConfig>): { inpu
           aks_cluster_name: c.clusterName,
           aks_resource_group: val('AZ_RESOURCE_GROUP'),
           build_images: val('BUILD_IMAGES'),
-          dns_label: azureDnsLabel(c.clusterName),
           ...common,
         },
         secret: ['azure_client_secret'],

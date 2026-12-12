@@ -69,7 +69,7 @@ GKE and DigitalOcean workflows have no uninstall. To remove the app there, destr
 
 | Command | What it checks |
 | --- | --- |
-| `npm test` | Every cloud with a `DOMAIN` in its file (`.env.gcp`, `.env.aws`, …; without the files EKS, AKS and DO use their default domains) |
+| `npm test` | Every cloud with a `DOMAIN` in its file (`.env.gcp`, `.env.aws`, …) |
 | `npm run test:gke` | `https://<DOMAIN from .env.gcp>` |
 | `npm run test:eks` | `https://<DOMAIN from .env.aws>` |
 | `npm run test:aks` | `https://<DOMAIN from .env.azure>` |
@@ -106,7 +106,7 @@ The layout is the same as the infra repo's `e2e/`, and the cluster and cloud var
 | `.env` | every command | `HEADLESS`, `DEPLOY_PROVIDER`, `GITHUB_REPO`, `GITHUB_FORM`, `GITHUB_FORM_WAIT_MIN`, `IMAGE_TAG`, `TLS_MODE`, `WAIT_FOR_DEPLOY`, `DEPLOY_TIMEOUT_MIN`, `APP_WAIT_MIN`, and the infra link: `INFRA_E2E_DIR`, `INFRA_PROFILE` |
 | `.env.gcp` | `deploy:gke`, `test:gke` | `DEPLOY_WORKFLOW_FILE`, `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE`, `GCP_SA_ID`, `GCP_SA_KEY_FILE`, `DOMAIN` |
 | `.env.aws` | `deploy:eks`, `uninstall:eks`, `test:eks` | `DEPLOY_WORKFLOW_FILE`, `AWS_CLUSTER_NAME`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `BUILD_IMAGES`, `DOMAIN` |
-| `.env.azure` | `deploy:aks`, `uninstall:aks`, `test:aks` | `DEPLOY_WORKFLOW_FILE`, `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET`, `AZ_RESOURCE_GROUP`, `AZ_DNS_LABEL`, `BUILD_IMAGES`, `DOMAIN` |
+| `.env.azure` | `deploy:aks`, `uninstall:aks`, `test:aks` | `DEPLOY_WORKFLOW_FILE`, `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET`, `AZ_RESOURCE_GROUP`, `BUILD_IMAGES`, `DOMAIN` |
 | `.env.do` | `deploy:do`, `test:do` | `DEPLOY_WORKFLOW_FILE`, `DO_CLUSTER_NAME`, `DO_TOKEN`, `DOMAIN` |
 
 How the files combine:
@@ -118,7 +118,7 @@ How the files combine:
     GCP_PROJECT_ID  (.env.gcp)
     GCP_SA_ID or GCP_SA_KEY_FILE, or INFRA_E2E_DIR in .env  (.env.gcp)
   ```
-- **`DOMAIN`:** empty means `<ip>.sslip.io` (on AKS, `<label>.<region>.cloudapp.azure.com`). Leaving the line out counts as missing.
+- **`DOMAIN`:** optional on every cloud. Empty or left out = the app is served on `https://<ip-with-dashes>.sslip.io/` (sslip.io resolves that name to the load balancer IP, so no DNS setup, zone or cloud-specific name is needed) with a real Let's Encrypt certificate. A domain belongs to one account's DNS, so with profiles set it in `.env.<profile>.<cloud>` (e.g. `.env.mahesh.azure`); `DOMAIN` in a plain `.env.<cloud>` is ignored while a profile is active.
 - **Credentials:** only ever logged as `(hidden)` or a length. `.env`, `.env.*` (except the `.example` templates), `.auth/` and `.secrets/` are git-ignored. Never commit them.
 - **`DEPLOY` and `PROFILE`:** the npm commands set these. A file that sets either one stops the run.
 
@@ -179,9 +179,9 @@ Infra repo: …/concrete-detection-infra/e2e  (profile mahesh: .env.mahesh.*, ou
 ```
 
 - **No guessing:** with no profile chosen, or a profile that has no cluster or credentials for that cloud in the infra repo, the run stops before touching GitHub and prints the exact infra command to run (e.g. `PROFILE=mahesh npm run aws:all`).
-- **Nothing to rename per account:** names that must be unique across a whole cloud are derived from the account. The AKS ingress name is `<cluster>-<first 8 of the subscription ID>.<region>.cloudapp.azure.com`; the infra repo does the same for its state buckets and storage accounts.
-- **Your own settings stay optional:** `.env.<profile>.<cloud>` or `.env.<cloud>` override the templates (e.g. another `DOMAIN`), and anything set there wins over the infra values.
-- **A domain can point to one account at a time.** That's DNS itself, not these tests. With `DOMAIN` set, the account you deploy to creates its own DNS zone, and the domain only works once the registrar (Hostinger) points to that zone. For another account either move the nameservers or deploy with `DOMAIN=` (served on the cloud's own name, with a valid certificate).
+- **Nothing to rename per account:** without a domain every cloud serves on `<ip>.sslip.io`, so there are no globally unique names to clash (the old Azure `cloudapp.azure.com` label is not used any more). The infra repo derives its state bucket and storage account names from the account.
+- **Your own settings stay optional:** `.env.<profile>.<cloud>` or `.env.<cloud>` override the templates (e.g. a `DOMAIN` in `.env.<profile>.<cloud>`), and anything set there wins over the infra values.
+- **A domain can point to one account at a time.** That's DNS itself, not these tests. With `DOMAIN` set, the account you deploy to creates its own DNS zone, and the domain only works once the registrar (Hostinger) points to that zone. For another account either move the nameservers or deploy without a domain (served on `<ip>.sslip.io`, with a valid certificate).
 - **Teardown per account:** `npm run uninstall:aks` (or `uninstall:eks`) here, then `npm run azure:cluster:destroy` (or `aws:cluster:destroy`) in the infra repo, with the same active profile.
 
 ### GKE: where the service account key comes from
@@ -257,7 +257,7 @@ npm run uninstall:eks    # EKS / AKS: remove the app (and its load balancer) fir
 
 ## 6. Run the app checks in GitHub Actions
 
-Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pick a `target` (`all`, `eks`, `aks` or `do`) or a `base_url`. The HTML report is attached to the run as the `playwright-report` artifact. CI has no settings files, so it uses the default domains.
+Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pick a `target` (`all`, `eks`, `aks` or `do`) or a `base_url`. The HTML report is attached to the run as the `playwright-report` artifact. CI has no settings files and no default domains: pass a `base_url`.
 
 ---
 
