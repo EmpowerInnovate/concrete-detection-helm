@@ -227,6 +227,73 @@ jobs:
           exit 1
         fi
 
+    # Runs first when a domain is set: finds or creates the domain's DNS zone and checks that the registrar
+    # points to it. If not, the run stops in about a minute with the name servers to set at Hostinger,
+    # instead of failing after the whole deploy. The A record is set later, once the ingress IP is known.
+    - name: Check the domain's DNS zone and name servers
+      if: ${{ github.event.inputs.action == 'deploy' && github.event.inputs.domain != '' }}
+      env:
+        DOMAIN: ${{ github.event.inputs.domain }}
+      run: |
+        # --- shared: check that the registrar (Hostinger) delegates the domain to this zone -------------
+        # Asks the TLD's own name server, so resolver caches don't matter. On a mismatch the run stops
+        # here, before anything is deployed, and prints the name servers to set (log + run summary).
+        check_delegation() {
+          local zone="$1" want="$2" where="$3" tld tld_ns got
+          want=$(echo "$want" | tr 'A-Z' 'a-z' | sed 's/\.$//' | grep -v '^$' | sort -u)
+          if [[ -z "$want" ]]; then
+            echo "::error::Could not read the name servers of the $where for $zone"
+            return 1
+          fi
+          tld="${zone##*.}"
+          tld_ns=$(dig +short NS "$tld." @1.1.1.1 | head -n 1)
+          got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          echo "================================================================"
+          echo " Name servers of the $where for $zone:"
+          for ns in $want; do echo "   $ns"; done
+          echo " The registrar currently delegates $zone to: $(echo ${got:-nothing})"
+          echo "================================================================"
+          if [[ "$got" == "$want" ]]; then
+            echo "Delegation OK: $zone -> $(echo $want)"
+            return 0
+          fi
+          {
+            echo "### Action needed: set the name servers of $zone"
+            echo ""
+            echo "At Hostinger: **Domains > $zone > DNS / Nameservers > Change nameservers**, choose custom name servers and enter exactly:"
+            echo ""
+            for ns in $want; do echo "- \`$ns\`"; done
+            echo ""
+            echo "Currently delegated to: $(echo ${got:-nothing})"
+            echo ""
+            echo "Then run this workflow again (the change usually takes a few minutes, sometimes a few hours)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Set these name servers at Hostinger::$zone is delegated to [$(echo ${got:-nothing})], not to the $where. At Hostinger (Domains > $zone > DNS / Nameservers > Change nameservers) set exactly: $(echo $want) - then re-run this workflow. Nothing was deployed."
+          return 1
+        }
+        FQDN="${DOMAIN,,}"; FQDN="${FQDN%.}"
+        # The closest public hosted zone that contains the domain; none = create one for it.
+        ZONE_ID="" ZONE_NAME=""
+        NAME="$FQDN"
+        while [[ "$NAME" == *.* ]]; do
+          ZONE_ID=$(aws route53 list-hosted-zones-by-name --dns-name "$NAME." \
+            --query "HostedZones[?Name=='$NAME.' && Config.PrivateZone==\`false\`].Id | [0]" --output text)
+          if [[ -n "$ZONE_ID" && "$ZONE_ID" != "None" ]]; then ZONE_NAME="$NAME"; break; fi
+          ZONE_ID=""; NAME="${NAME#*.}"
+        done
+        if [[ -z "$ZONE_ID" ]]; then
+          echo "No Route 53 hosted zone for $FQDN - creating it"
+          ZONE_ID=$(aws route53 create-hosted-zone --name "$FQDN" \
+            --caller-reference "crack-detection-$(date +%s)" \
+            --hosted-zone-config Comment="Managed zone for crack detection" \
+            --query "HostedZone.Id" --output text)
+          ZONE_NAME="$FQDN"
+        fi
+        ZONE_ID="${ZONE_ID#/hostedzone/}"
+        echo "Hosted zone: $ZONE_NAME ($ZONE_ID)"
+        ZONE_NS=$(aws route53 get-hosted-zone --id "$ZONE_ID" --query "DelegationSet.NameServers" --output text | tr '\t' '\n')
+        check_delegation "$ZONE_NAME" "$ZONE_NS" "Route 53 hosted zone $ZONE_ID"
+
     - name: Install Helm
       run: |
         curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
@@ -245,7 +312,28 @@ jobs:
           --namespace ingress-nginx --create-namespace \
           --set-string controller.service.annotations."service\.beta\.kubernetes\.io/aws-load-balancer-type"=nlb \
           --set-string controller.service.annotations."service\.beta\.kubernetes\.io/aws-load-balancer-cross-zone-load-balancing-enabled"=true \
-          --wait --timeout 10m
+          --wait --timeout 10m || {
+          # Helm only says "context deadline exceeded". Show why the controller or its load balancer is not ready.
+          echo "::group::ingress-nginx diagnostics"
+          kubectl get nodes -o wide || true
+          kubectl get pods,svc -n ingress-nginx -o wide || true
+          EVENTS=$(kubectl describe svc ingress-nginx-controller -n ingress-nginx 2>/dev/null | sed -n '/Events:/,$p')
+          echo "$EVENTS"
+          kubectl get events -n ingress-nginx --sort-by=.lastTimestamp 2>/dev/null | tail -n 30 || true
+          echo "::endgroup::"
+          if grep -qi "CreateServiceLinkedRole" <<<"$EVENTS"; then
+            echo "::error::The cluster may not create the ELB service-linked role in this AWS account. Run once: aws iam create-service-linked-role --aws-service-name elasticloadbalancing.amazonaws.com - then re-run."
+          elif grep -qi "suitable subnets\|no subnets\|could not find any suitable" <<<"$EVENTS"; then
+            echo "::error::No public subnets are tagged for load balancers. Tag the cluster's public subnets with kubernetes.io/role/elb=1 (the infra repo should do this), then re-run."
+          elif grep -qi "AccessDenied\|UnauthorizedOperation\|not authorized" <<<"$EVENTS"; then
+            echo "::error::The EKS cluster role is not allowed to create the load balancer (see events above)."
+          elif grep -qi "LimitExceeded\|quota\|TooMany" <<<"$EVENTS"; then
+            echo "::error::AWS refused the load balancer because of a quota limit in this account/region (see events above)."
+          else
+            echo "::error::ingress-nginx did not become ready in 10 minutes on EKS. See the diagnostics above (pods Pending = not enough nodes/CPU; service <pending> = load balancer not created - its events say why)."
+          fi
+          exit 1
+        }
         kubectl get svc ingress-nginx-controller -n ingress-nginx
 
         LB_HOST=""

@@ -148,6 +148,70 @@ jobs:
         --zone ${{ github.event.inputs.gcp_cluster_zone }} \
         --project "$GCP_PROJECT"
 
+    # Runs first when a domain is set: finds or creates the domain's DNS zone and checks that the registrar
+    # points to it. If not, the run stops in about a minute with the name servers to set at Hostinger,
+    # instead of failing after the whole deploy. The A record is set later, once the ingress IP is known.
+    - name: Check the domain's DNS zone and name servers
+      if: ${{ github.event.inputs.domain != '' }}
+      run: |
+        # --- shared: check that the registrar (Hostinger) delegates the domain to this zone -------------
+        # Asks the TLD's own name server, so resolver caches don't matter. On a mismatch the run stops
+        # here, before anything is deployed, and prints the name servers to set (log + run summary).
+        check_delegation() {
+          local zone="$1" want="$2" where="$3" tld tld_ns got
+          want=$(echo "$want" | tr 'A-Z' 'a-z' | sed 's/\.$//' | grep -v '^$' | sort -u)
+          if [[ -z "$want" ]]; then
+            echo "::error::Could not read the name servers of the $where for $zone"
+            return 1
+          fi
+          tld="${zone##*.}"
+          tld_ns=$(dig +short NS "$tld." @1.1.1.1 | head -n 1)
+          got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          echo "================================================================"
+          echo " Name servers of the $where for $zone:"
+          for ns in $want; do echo "   $ns"; done
+          echo " The registrar currently delegates $zone to: $(echo ${got:-nothing})"
+          echo "================================================================"
+          if [[ "$got" == "$want" ]]; then
+            echo "Delegation OK: $zone -> $(echo $want)"
+            return 0
+          fi
+          {
+            echo "### Action needed: set the name servers of $zone"
+            echo ""
+            echo "At Hostinger: **Domains > $zone > DNS / Nameservers > Change nameservers**, choose custom name servers and enter exactly:"
+            echo ""
+            for ns in $want; do echo "- \`$ns\`"; done
+            echo ""
+            echo "Currently delegated to: $(echo ${got:-nothing})"
+            echo ""
+            echo "Then run this workflow again (the change usually takes a few minutes, sometimes a few hours)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Set these name servers at Hostinger::$zone is delegated to [$(echo ${got:-nothing})], not to the $where. At Hostinger (Domains > $zone > DNS / Nameservers > Change nameservers) set exactly: $(echo $want) - then re-run this workflow. Nothing was deployed."
+          return 1
+        }
+        DOMAIN="${DOMAIN,,}"; DOMAIN="${DOMAIN%.}"
+        FQDN_DOT="${DOMAIN}."
+        # The most specific public Cloud DNS zone that contains the domain; none = create one for it.
+        ZONE=""; ZONE_DNS=""
+        while IFS=$'\t' read -r name dns; do
+          [[ -z "$name" ]] && continue
+          if [[ "$FQDN_DOT" == "$dns" || "$FQDN_DOT" == *".$dns" ]] && (( ${#dns} > ${#ZONE_DNS} )); then
+            ZONE="$name"; ZONE_DNS="$dns"
+          fi
+        done < <(gcloud dns managed-zones list --project="$GCP_PROJECT" --filter="visibility=public" --format="value(name,dnsName)")
+        if [[ -z "$ZONE" ]]; then
+          ZONE=$(echo "$DOMAIN" | tr 'A-Z.' 'a-z-' | tr -cd 'a-z0-9-' | cut -c1-63)
+          [[ "$ZONE" =~ ^[a-z] ]] || ZONE="z-${ZONE:0:61}"
+          ZONE_DNS="$FQDN_DOT"
+          echo "No Cloud DNS zone contains $DOMAIN - creating zone '$ZONE' for $ZONE_DNS"
+          gcloud dns managed-zones create "$ZONE" --project="$GCP_PROJECT" \
+            --description="Managed zone for crack detection ($DOMAIN)" --dns-name="$ZONE_DNS" --visibility="public"
+        fi
+        echo "Using Cloud DNS zone '$ZONE' ($ZONE_DNS)"
+        ZONE_NS=$(gcloud dns managed-zones describe "$ZONE" --project="$GCP_PROJECT" --format="value(nameServers)" | tr ';' '\n')
+        check_delegation "${ZONE_DNS%.}" "$ZONE_NS" "Cloud DNS zone '$ZONE' (project $GCP_PROJECT)"
+
     - name: Install Helm
       run: |
         curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
@@ -181,7 +245,26 @@ jobs:
         helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
           --namespace ingress-nginx --create-namespace \
           --set controller.service.loadBalancerIP="$IP" \
-          --wait --timeout 10m
+          --wait --timeout 10m || {
+          # Helm only says "context deadline exceeded". Show why the controller or its load balancer is not ready.
+          echo "::group::ingress-nginx diagnostics"
+          kubectl get nodes -o wide || true
+          kubectl get pods,svc -n ingress-nginx -o wide || true
+          EVENTS=$(kubectl describe svc ingress-nginx-controller -n ingress-nginx 2>/dev/null | sed -n '/Events:/,$p')
+          echo "$EVENTS"
+          kubectl get events -n ingress-nginx --sort-by=.lastTimestamp 2>/dev/null | tail -n 30 || true
+          echo "::endgroup::"
+          if grep -qi "quota\|QUOTA_EXCEEDED\|IN_USE_ADDRESSES" <<<"$EVENTS"; then
+            echo "::error::GCP refused the load balancer because of a quota limit in this project (see events above)."
+          elif grep -qi "already in use\|is in use\|IP_IN_USE" <<<"$EVENTS"; then
+            echo "::error::The static IP is already used by another load balancer (see events above)."
+          elif grep -qi "Forbidden\|PERMISSION_DENIED\|permission" <<<"$EVENTS"; then
+            echo "::error::GKE is not allowed to create the load balancer (see events above)."
+          else
+            echo "::error::ingress-nginx did not become ready in 10 minutes on GKE. See the diagnostics above (pods Pending = not enough nodes/CPU; service <pending> = load balancer not created - its events say why)."
+          fi
+          exit 1
+        }
         for i in {1..60}; do
           LB_IP=$(kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
           if [[ "$LB_IP" == "$IP" ]]; then

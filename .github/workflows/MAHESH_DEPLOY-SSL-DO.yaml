@@ -155,6 +155,63 @@ jobs:
       run: |
         doctl kubernetes cluster kubeconfig save ${{ github.event.inputs.do_cluster_name }}
 
+    # Runs first when a domain is set: finds or creates the domain's DNS zone and checks that the registrar
+    # points to it. If not, the run stops in about a minute with the name servers to set at Hostinger,
+    # instead of failing after the whole deploy. The A record is set later, once the ingress IP is known.
+    - name: Check the domain's DNS zone and name servers
+      if: ${{ github.event.inputs.action != 'remove-dns-record' && github.event.inputs.domain != '' }}
+      run: |
+        # --- shared: check that the registrar (Hostinger) delegates the domain to this zone -------------
+        # Asks the TLD's own name server, so resolver caches don't matter. On a mismatch the run stops
+        # here, before anything is deployed, and prints the name servers to set (log + run summary).
+        check_delegation() {
+          local zone="$1" want="$2" where="$3" tld tld_ns got
+          want=$(echo "$want" | tr 'A-Z' 'a-z' | sed 's/\.$//' | grep -v '^$' | sort -u)
+          if [[ -z "$want" ]]; then
+            echo "::error::Could not read the name servers of the $where for $zone"
+            return 1
+          fi
+          tld="${zone##*.}"
+          tld_ns=$(dig +short NS "$tld." @1.1.1.1 | head -n 1)
+          got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          echo "================================================================"
+          echo " Name servers of the $where for $zone:"
+          for ns in $want; do echo "   $ns"; done
+          echo " The registrar currently delegates $zone to: $(echo ${got:-nothing})"
+          echo "================================================================"
+          if [[ "$got" == "$want" ]]; then
+            echo "Delegation OK: $zone -> $(echo $want)"
+            return 0
+          fi
+          {
+            echo "### Action needed: set the name servers of $zone"
+            echo ""
+            echo "At Hostinger: **Domains > $zone > DNS / Nameservers > Change nameservers**, choose custom name servers and enter exactly:"
+            echo ""
+            for ns in $want; do echo "- \`$ns\`"; done
+            echo ""
+            echo "Currently delegated to: $(echo ${got:-nothing})"
+            echo ""
+            echo "Then run this workflow again (the change usually takes a few minutes, sometimes a few hours)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Set these name servers at Hostinger::$zone is delegated to [$(echo ${got:-nothing})], not to the $where. At Hostinger (Domains > $zone > DNS / Nameservers > Change nameservers) set exactly: $(echo $want) - then re-run this workflow. Nothing was deployed."
+          return 1
+        }
+        echo "::add-mask::$DNS_DO_TOKEN"
+        dodns() { doctl --access-token "$DNS_DO_TOKEN" "$@"; }
+        DOMAIN="${DOMAIN,,}"; DOMAIN="${DOMAIN%.}"
+        if ! dodns compute domain get "$DOMAIN" >/dev/null 2>&1; then
+          echo "Domain $DOMAIN is not in the DNS home account yet - adding it"
+          if ! OUT=$(dodns compute domain create "$DOMAIN" 2>&1); then
+            echo "$OUT"
+            if grep -qi "already exists" <<<"$OUT"; then
+              echo "::error::$DOMAIN is in ANOTHER DigitalOcean account's DNS (a domain can be in only one DigitalOcean account worldwide). Set dns_do_token to an API token of that account, or delete the domain there (Networking > Domains > $DOMAIN > More > Delete) and re-run."
+            fi
+            exit 1
+          fi
+        fi
+        check_delegation "$DOMAIN" "$(printf '%s\n' ns1.digitalocean.com ns2.digitalocean.com ns3.digitalocean.com)" "DigitalOcean DNS"
+
     - name: Install Helm
       if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       run: |

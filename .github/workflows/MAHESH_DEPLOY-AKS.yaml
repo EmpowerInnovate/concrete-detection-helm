@@ -239,6 +239,60 @@ jobs:
         LOCATION=$(az aks show --resource-group "$RG" --name "$CLUSTER_NAME" --query location -o tsv)
         echo "location=$LOCATION" >> "$GITHUB_OUTPUT"
 
+    # Runs first when a domain is set: finds or creates the domain's DNS zone and checks that the registrar
+    # points to it. If not, the run stops in about a minute with the name servers to set at Hostinger,
+    # instead of failing after the whole deploy. The A record is set later, once the ingress IP is known.
+    - name: Check the domain's DNS zone and name servers
+      if: ${{ github.event.inputs.action == 'deploy' && github.event.inputs.domain != '' }}
+      env:
+        DOMAIN: ${{ github.event.inputs.domain }}
+        LOCATION: ${{ steps.aks.outputs.location }}
+      run: |
+        # --- shared: check that the registrar (Hostinger) delegates the domain to this zone -------------
+        # Asks the TLD's own name server, so resolver caches don't matter. On a mismatch the run stops
+        # here, before anything is deployed, and prints the name servers to set (log + run summary).
+        check_delegation() {
+          local zone="$1" want="$2" where="$3" tld tld_ns got
+          want=$(echo "$want" | tr 'A-Z' 'a-z' | sed 's/\.$//' | grep -v '^$' | sort -u)
+          if [[ -z "$want" ]]; then
+            echo "::error::Could not read the name servers of the $where for $zone"
+            return 1
+          fi
+          tld="${zone##*.}"
+          tld_ns=$(dig +short NS "$tld." @1.1.1.1 | head -n 1)
+          got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          echo "================================================================"
+          echo " Name servers of the $where for $zone:"
+          for ns in $want; do echo "   $ns"; done
+          echo " The registrar currently delegates $zone to: $(echo ${got:-nothing})"
+          echo "================================================================"
+          if [[ "$got" == "$want" ]]; then
+            echo "Delegation OK: $zone -> $(echo $want)"
+            return 0
+          fi
+          {
+            echo "### Action needed: set the name servers of $zone"
+            echo ""
+            echo "At Hostinger: **Domains > $zone > DNS / Nameservers > Change nameservers**, choose custom name servers and enter exactly:"
+            echo ""
+            for ns in $want; do echo "- \`$ns\`"; done
+            echo ""
+            echo "Currently delegated to: $(echo ${got:-nothing})"
+            echo ""
+            echo "Then run this workflow again (the change usually takes a few minutes, sometimes a few hours)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Set these name servers at Hostinger::$zone is delegated to [$(echo ${got:-nothing})], not to the $where. At Hostinger (Domains > $zone > DNS / Nameservers > Change nameservers) set exactly: $(echo $want) - then re-run this workflow. Nothing was deployed."
+          return 1
+        }
+        DOMAIN="${DOMAIN,,}"; DOMAIN="${DOMAIN%.}"
+        if ! az network dns zone show -g "$DNS_RESOURCE_GROUP" -n "$DOMAIN" --output none 2>/dev/null; then
+          echo "No Azure DNS zone for $DOMAIN in $DNS_RESOURCE_GROUP - creating it"
+          az group create -n "$DNS_RESOURCE_GROUP" -l "$LOCATION" --output none
+          az network dns zone create -g "$DNS_RESOURCE_GROUP" -n "$DOMAIN" --output none
+        fi
+        ZONE_NS=$(az network dns zone show -g "$DNS_RESOURCE_GROUP" -n "$DOMAIN" --query nameServers -o tsv)
+        check_delegation "$DOMAIN" "$ZONE_NS" "Azure DNS zone (resource group $DNS_RESOURCE_GROUP)"
+
     - name: Install Helm
       run: |
         curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
