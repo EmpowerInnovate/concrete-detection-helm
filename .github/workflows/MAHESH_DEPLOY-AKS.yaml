@@ -79,9 +79,9 @@ on:
         default: "auto"
         type: string
       dns_label:
-        description: "[Azure] DNS label for the ingress IP -> <label>.<region>.cloudapp.azure.com (unique per region)"
-        required: true
-        default: "crack-detection-mahesh"
+        description: "[Azure] DNS label for the ingress IP -> <label>.<region>.cloudapp.azure.com. auto = <cluster>-<first 8 of subscription id>, unique per account"
+        required: false
+        default: "auto"
         type: string
       domain:
         description: "Domain in Azure DNS (zone in crack-detection-dns-rg); its A record is pointed at the ingress IP. Clear it to use <dns_label>.<region>.cloudapp.azure.com"
@@ -245,6 +245,16 @@ jobs:
         az aks get-credentials --resource-group "$RG" --name "$CLUSTER_NAME" --overwrite-existing --admin
         kubectl get nodes
 
+        # auto (or empty): a label of this account's own, so it can't collide with a label another
+        # account used before (Azure keeps used labels reserved per region, even after deletion).
+        DNS_LABEL="${DNS_LABEL,,}"
+        if [[ -z "$DNS_LABEL" || "$DNS_LABEL" == "auto" ]]; then
+          SUB=$(az account show --query id -o tsv | tr -cd 'a-z0-9' | cut -c1-8)
+          BASE=$(echo "${CLUSTER_NAME,,}" | tr -c 'a-z0-9-' '-' | sed 's/^[^a-z]*//; s/-*$//' | cut -c1-54)
+          DNS_LABEL="${BASE:-aks}-${SUB}"
+          echo "dns_label auto -> $DNS_LABEL"
+        fi
+        echo "dns_label=$DNS_LABEL" >> "$GITHUB_OUTPUT"
         # Azure DNS labels: 3-63 chars, lowercase letters/digits/hyphens, start with a letter.
         if [[ ! "$DNS_LABEL" =~ ^[a-z][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
           echo "::error::Invalid dns_label '$DNS_LABEL' (use 3-63 lowercase letters, digits or hyphens, starting with a letter)"
@@ -269,7 +279,7 @@ jobs:
       if: ${{ github.event.inputs.action == 'deploy' }}
       id: ingress
       env:
-        DNS_LABEL: ${{ github.event.inputs.dns_label }}
+        DNS_LABEL: ${{ steps.aks.outputs.dns_label }}
         FQDN: ${{ steps.aks.outputs.azure_fqdn }}
       run: |
         helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
@@ -291,7 +301,7 @@ jobs:
           kubectl get events -n ingress-nginx --sort-by=.lastTimestamp 2>/dev/null | tail -n 30 || true
           echo "::endgroup::"
           if grep -q "DnsRecordIsReserved" <<<"$EVENTS"; then
-            echo "::error::Azure DNS label '$DNS_LABEL' is reserved in this region (used before, maybe by another account). Run again with another dns_label, e.g. '$DNS_LABEL-2'."
+            echo "::error::Azure DNS label '$DNS_LABEL' is reserved in this region (used before, maybe by another account). Run again with dns_label 'auto' (a label of this account's own) or another value, e.g. '$DNS_LABEL-2'."
           elif grep -q "DnsRecordInUse\|already in use" <<<"$EVENTS"; then
             echo "::error::Azure DNS label '$DNS_LABEL' is in use by another public IP in this region. Run again with another dns_label."
           elif grep -qi "quota\|PublicIPCountLimit\|LimitExceeded" <<<"$EVENTS"; then
