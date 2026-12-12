@@ -1,9 +1,9 @@
 global:
   provider: gcp
-  domainName: maheshconcretegallery.online
-  domains:
-    - maheshconcretegallery.online
-    - mahesh.concretecrackgallery.online
+  # No domain is fixed in the chart. The deploy workflows set global.ingress.hosts from their
+  # "domain" input (empty = <ip>.sslip.io). domains is only read by the older GKE built-in
+  # ingress (className gce), e.g. --set "global.domains={my-domain.com}".
+  domains: []
 
   certName: concrete-gallery-cert
   staticIpName: concrete-detection-ip

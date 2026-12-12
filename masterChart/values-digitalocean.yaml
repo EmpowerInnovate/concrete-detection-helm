@@ -1,9 +1,8 @@
 global:
   provider: digitalocean
   # Ingress served by the ingress-nginx controller installed by the DO deploy workflow.
-  # The workflow sets hosts to the app domain (crackdetectiondo.online by default, whose A record
-  # it points at the controller's load balancer IP), or to <load-balancer-ip>.sslip.io when the
-  # domain input is cleared.
+  # The workflow sets hosts to its "domain" input (whose A record it points at the load
+  # balancer IP), or to <load-balancer-ip>.sslip.io when the domain is empty.
   # Leave hosts empty to serve the app on the load balancer IP only (HTTP).
   ingress:
     className: nginx

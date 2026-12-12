@@ -1,4 +1,12 @@
-{{- if and (eq (default "gcp" .Values.global.provider) "gcp") (eq (dig "ingress" "className" "gce" .Values.global) "gce") }}
+{{- /* Google-managed certificate, only for the older GKE built-in ingress (className gce).
+     Domains come from values (global.ingress.hosts, else global.domains) - none are written here. */ -}}
+{{- $ing := .Values.global.ingress | default dict }}
+{{- if and (eq (default "gcp" .Values.global.provider) "gcp") (eq (default "gce" $ing.className) "gce") }}
+{{- $domains := compact ($ing.hosts | default (list)) }}
+{{- if not $domains }}{{- $domains = compact (.Values.global.domains | default (list)) }}{{- end }}
+{{- if not $domains }}
+{{- fail "The Google-managed certificate needs at least one domain: set global.ingress.hosts (or global.domains)" }}
+{{- end }}
 apiVersion: networking.gke.io/v1
 kind: ManagedCertificate
 metadata:
@@ -6,12 +14,7 @@ metadata:
   namespace: default
 spec:
   domains:
-    {{- if .Values.global.domains }}
-    {{- range .Values.global.domains }}
-    - {{ . }}
-    {{- end }}
-    {{- else }}
-    - mahesh.concretecrackgallery.online
-    - maheshconcretegallery.online
+    {{- range $domains }}
+    - {{ . | quote }}
     {{- end }}
 {{- end }}

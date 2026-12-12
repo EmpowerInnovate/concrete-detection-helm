@@ -1,13 +1,39 @@
-{{- if ne (dig "ingress" "className" "gce" .Values.global) "gce" }}
+{{- /*
+One Ingress for every cloud. No domain is written in this file: hosts come from values
+(global.ingress.hosts), which the deploy workflows set from their "domain" input
+(or <ip>.sslip.io when the domain is empty).
+  className nginx (EKS, AKS, DO, GKE with ingress-nginx - what the workflows use)
+  className gce   (older GKE built-in ingress + Google-managed certificate)
+*/ -}}
 {{- $ing := .Values.global.ingress | default dict }}
+{{- $className := default "gce" $ing.className }}
 {{- $tls := $ing.tls | default dict }}
-{{- $hosts := $ing.hosts | default (list "") }}
+{{- /* Rules keep empty entries: an empty host is a catch-all rule, so the bare IP keeps working
+     next to the domain (the workflows set hosts[0]=<domain>, hosts[1]=""). TLS uses the non-empty ones. */}}
+{{- $ruleHosts := $ing.hosts | default (list "") }}
+{{- $hosts := compact $ruleHosts }}
+{{- if and (eq $className "gce") (not $hosts) }}
+{{- $hosts = compact (.Values.global.domains | default (list)) }}
+{{- end }}
+{{- if eq $className "gce" }}
+{{- $ruleHosts = $hosts }}
+{{- end }}
 {{- $annotations := $ing.annotations | default dict }}
+{{- if eq $className "gce" }}
+{{- if not $hosts }}
+{{- fail "className gce needs at least one domain: set global.ingress.hosts (or global.domains)" }}
+{{- end }}
+{{- $gce := dict "kubernetes.io/ingress.class" "gce" }}
+{{- $_ := set $gce "networking.gke.io/managed-certificates" (default "concrete-gallery-cert" .Values.global.certName) }}
+{{- $_ = set $gce "kubernetes.io/ingress.global-static-ip-name" (default "concrete-detection-ip" .Values.global.staticIpName) }}
+{{- $annotations = merge $gce $annotations }}
+{{- else }}
 {{- if $tls.clusterIssuer }}
 {{- $annotations = merge (dict "cert-manager.io/cluster-issuer" $tls.clusterIssuer) $annotations }}
 {{- end }}
-{{- if and $tls.enabled (not (compact $hosts)) }}
+{{- if and $tls.enabled (not $hosts) }}
 {{- fail "global.ingress.tls.enabled requires at least one entry in global.ingress.hosts" }}
+{{- end }}
 {{- end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -19,17 +45,18 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  ingressClassName: {{ default "nginx" $ing.className | quote }}
-  {{- if $tls.enabled }}
+  ingressClassName: {{ $className | quote }}
+  {{- if and $tls.enabled (ne $className "gce") }}
   tls:
     - hosts:
-        {{- range compact $hosts }}
+        {{- range $hosts }}
         - {{ . | quote }}
         {{- end }}
       secretName: {{ default "concrete-gallery-tls" $tls.secretName | quote }}
   {{- end }}
   rules:
-    {{- range $hosts }}
+    {{- /* No hosts = one rule without a host: serve on the load balancer address. */}}
+    {{- range $ruleHosts }}
     - http:
         paths:
           - path: /
@@ -57,68 +84,3 @@ spec:
       host: {{ . | quote }}
       {{- end }}
     {{- end }}
-{{- else }}
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: concrete-gallery-ingress
-  namespace: default
-  annotations:
-    kubernetes.io/ingress.class: "gce"
-    networking.gke.io/managed-certificates: "concrete-gallery-cert"
-    kubernetes.io/ingress.global-static-ip-name: "concrete-detection-ip"
-spec:
-  ingressClassName: "gce"
-  rules:
-    # 1. AWS Route 53 Domain
-    - host: mahesh.concretecrackgallery.online
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: concrete-image-gallery-svc-lb
-                port:
-                  number: 8082
-          - path: /upload
-            pathType: Prefix
-            backend:
-              service:
-                name: image-upload-svc-lb
-                port:
-                  number: 8080
-          - path: /uploaded
-            pathType: Prefix
-            backend:
-              service:
-                name: image-upload-svc-lb
-                port:
-                  number: 8080
-
-    # 2. GCP Domain
-    - host: maheshconcretegallery.online
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: concrete-image-gallery-svc-lb
-                port:
-                  number: 8082
-          - path: /upload
-            pathType: Prefix
-            backend:
-              service:
-                name: image-upload-svc-lb
-                port:
-                  number: 8080
-          - path: /uploaded
-            pathType: Prefix
-            backend:
-              service:
-                name: image-upload-svc-lb
-                port:
-                  number: 8080
-{{- end }}
