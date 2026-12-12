@@ -18,8 +18,13 @@ test.skip(!deployCfg.enabled, 'Deploy runs only with DEPLOY=1 (npm run deploy)')
 
 // Close this step's Chrome window as soon as it succeeds (the run is followed to the end anyway).
 // A failed step keeps its window open, so you can see where it stopped.
+// Close the Chrome window when the test ends, passed or failed (a failure screenshot is kept first).
 test.afterEach(async ({ page }, testInfo) => {
-  if (testInfo.status === testInfo.expectedStatus) await page.close().catch(() => {});
+  if (testInfo.status !== testInfo.expectedStatus && !page.isClosed()) {
+    const shot = await page.screenshot({ timeout: 10_000 }).catch(() => null);
+    if (shot) await testInfo.attach('screenshot at failure', { body: shot, contentType: 'image/png' });
+  }
+  await page.close().catch(() => {});
 });
 
 test(`${deployCfg.action} crack-detection on ${deployCfg.provider || '?'}`, async ({ page, request }) => {
@@ -49,7 +54,14 @@ test(`${deployCfg.action} crack-detection on ${deployCfg.provider || '?'}`, asyn
 
   await test.step('Wait for the run to finish', async () => {
     const status = await gh.waitForRun(runUrl, deployCfg.timeoutMs);
-    expect(status, `deploy run ${runUrl}`).toMatch(/^Success$/i);
+    if (!/^Success$/i.test(status)) {
+      const steps = await gh.failedSteps(runUrl);
+      throw new Error(
+        `The ${c.provider.toUpperCase()} run ended with: ${status}\n` +
+          (steps.length ? `Failed step${steps.length > 1 ? 's' : ''}:\n${steps.map((x) => `  - ${x}`).join('\n')}\n` : '') +
+          `Logs: ${runUrl}`,
+      );
+    }
   });
 
   if (deployCfg.action !== 'deploy') return;

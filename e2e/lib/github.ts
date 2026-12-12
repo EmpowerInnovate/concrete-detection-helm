@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { checkInputs, type WorkflowInput } from './workflow';
 
 /** Prints a highly visible message in the terminal. */
@@ -233,20 +233,33 @@ export class GitHubActions {
     return runUrl;
   }
 
-  /** Copy text to the clipboard (xclip / xsel / wl-copy). Returns false if none is installed. */
-  private copyToClipboard(text: string): boolean {
+  /**
+   * Copy text to the clipboard (wl-copy / xclip / xsel). Returns false if none works.
+   * Never blocks Node: these tools stay running in the background to serve the clipboard, and a
+   * synchronous call that waits for them freezes the whole test (no timeout, no Ctrl+C).
+   */
+  private async copyToClipboard(text: string): Promise<boolean> {
     const tools: [string, string[]][] = [
+      ['wl-copy', []],
       ['xclip', ['-selection', 'clipboard']],
       ['xsel', ['--clipboard', '--input']],
-      ['wl-copy', []],
     ];
     for (const [cmd, args] of tools) {
-      try {
-        execFileSync(cmd, args, { input: text, stdio: ['pipe', 'ignore', 'ignore'], timeout: 5_000 });
-        return true;
-      } catch {
-        // not installed / no display - try the next one
-      }
+      const ok = await new Promise<boolean>((resolve) => {
+        let child;
+        try {
+          child = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'], detached: true });
+        } catch {
+          return resolve(false);
+        }
+        const timer = setTimeout(() => resolve(true), 3_000); // still serving the clipboard = copied
+        child.once('error', () => { clearTimeout(timer); resolve(false); }); // not installed
+        child.once('exit', (code) => { clearTimeout(timer); resolve(code === 0); });
+        child.stdin?.on('error', () => {});
+        child.stdin?.end(text);
+        child.unref();
+      });
+      if (ok) return true;
     }
     return false;
   }
@@ -285,8 +298,9 @@ export class GitHubActions {
       if (await this.hasValue(panel, input, defs[input], inputs[input])) filled.push(input);
       else console.log(`  not pre-filled: ${input}${problems[input] ? ` (${problems[input]})` : ''}`);
     }
-    const secret = secretInputs.map((i) => inputs[i]).find(Boolean);
-    const inClipboard = secret ? this.copyToClipboard(secret) : false;
+    // Only needed when a key could not be pre-filled and you have to paste it.
+    const secret = secretInputs.filter((i) => !filled.includes(i)).map((i) => inputs[i]).find(Boolean);
+    const inClipboard = secret ? await this.copyToClipboard(secret) : false;
 
     const lines = [
       'ACTION NEEDED: check the "Run workflow" form in Chrome and click "Run workflow"',
@@ -390,6 +404,35 @@ export class GitHubActions {
       action_required: 'Failure',
     };
     return byConclusion[run.conclusion ?? ''] ?? 'Failure';
+  }
+
+  /**
+   * Names of the failed steps of a finished run, e.g. ["deploy / Ensure NGINX Ingress Controller is installed (AKS)"].
+   * From the REST API (public repos); falls back to the run page's failed-step links. [] if unknown.
+   */
+  async failedSteps(runUrl: string): Promise<string[]> {
+    const runId = runUrl.match(/\/runs\/(\d+)/)?.[1] ?? '';
+    const res = await this.page
+      .context()
+      .request.get(`https://api.github.com/repos/${this.repo}/actions/runs/${runId}/jobs?per_page=100`, {
+        headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+        timeout: 15_000,
+      })
+      .catch(() => null);
+    if (res?.ok()) {
+      const data = (await res.json().catch(() => ({}))) as {
+        jobs?: { name: string; conclusion: string | null; steps?: { name: string; conclusion: string | null }[] }[];
+      };
+      const out: string[] = [];
+      for (const job of data.jobs ?? []) {
+        for (const step of job.steps ?? []) {
+          if (step.conclusion === 'failure' || step.conclusion === 'timed_out') out.push(`${job.name} / ${step.name}`);
+        }
+        if (job.conclusion === 'failure' && !(job.steps ?? []).some((st) => st.conclusion === 'failure')) out.push(job.name);
+      }
+      if (out.length) return out;
+    }
+    return [];
   }
 
   /** Status from the run page text ("Status  Success"); fallback for older GitHub layouts. */

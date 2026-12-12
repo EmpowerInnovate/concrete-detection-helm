@@ -1,5 +1,6 @@
 import { defineConfig, devices, type PlaywrightTestProject } from '@playwright/test';
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 import { CLOUD_OF, cloudEnvFile, currentProvider, loadEnv, readCloud, type Provider } from './lib/env';
 import { DEPLOYED_URL_FILE, GCP_AUTH_FILE, GITHUB_AUTH_FILE } from './lib/paths';
 
@@ -109,9 +110,32 @@ const deployProjects: PlaywrightTestProject[] = [
     : []),
 ];
 
+// Hard limit for a whole deploy run (sign-in + form + pipeline + app check + slack). Enforced by the
+// main Playwright process, so it stops the run and closes Chrome even if a test is stuck.
+const minutes = (name: string, dflt: number) => Number(process.env[name] || dflt) || dflt;
+const deployRunLimitMs =
+  (20 + minutes('GITHUB_FORM_WAIT_MIN', 20) + minutes('DEPLOY_TIMEOUT_MIN', 40) +
+    minutes('APP_WAIT_MIN', 10) + 30) * 60_000;
+
+// Last-resort watchdog in the main Playwright process: if the run is still going 5 minutes after the
+// limit above (a test stuck so hard that Playwright can't stop it), kill the test workers - their
+// Chrome windows close with them - and exit with an error.
+if (deploying && !process.env.TEST_WORKER_INDEX) {
+  setTimeout(() => {
+    console.error(`\nThe deploy run went over its ${Math.round(deployRunLimitMs / 60_000)} min limit and was stopped. Check the run on GitHub Actions.`);
+    try {
+      spawn('pkill', ['-KILL', '-P', String(process.pid)], { stdio: 'ignore' });
+    } catch {
+      // pkill missing - exiting still ends the run
+    }
+    setTimeout(() => process.exit(1), 2_000).unref();
+  }, deployRunLimitMs + 5 * 60_000).unref();
+}
+
 export default defineConfig({
   testDir: './tests',
   timeout: 60_000,
+  globalTimeout: deploying ? deployRunLimitMs : 0,
   workers: deploying ? 1 : undefined,
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI || deploying ? [['list'], ['html', { open: 'never' }]] : 'list',
@@ -120,6 +144,9 @@ export default defineConfig({
     // Left at false on purpose: an untrusted or wrong-name certificate fails the run.
     // Set ALLOW_UNTRUSTED_TLS=1 for letsencrypt-staging or mkcert deployments.
     ignoreHTTPSErrors: process.env.ALLOW_UNTRUSTED_TLS === '1',
+    // No click, fill or page load may wait forever (the default is no limit).
+    actionTimeout: 60_000,
+    navigationTimeout: 90_000,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
