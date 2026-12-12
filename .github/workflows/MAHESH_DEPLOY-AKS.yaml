@@ -261,6 +261,13 @@ jobs:
           tld="${zone##*.}"
           tld_ns=$(dig +short NS "$tld." @1.1.1.1 | head -n 1)
           got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          # Just changed at the registrar? The TLD can take a little while: re-check for about a minute.
+          for i in 1 2 3 4; do
+            [[ "$got" == "$want" ]] && break
+            echo "Name servers don't match yet - checking again in 15 s ($i/4)"
+            sleep 15
+            got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          done
           echo "================================================================"
           echo " Name servers of the $where for $zone:"
           for ns in $want; do echo "   $ns"; done

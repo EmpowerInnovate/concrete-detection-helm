@@ -231,6 +231,7 @@ jobs:
     # points to it. If not, the run stops in about a minute with the name servers to set at Hostinger,
     # instead of failing after the whole deploy. The A record is set later, once the ingress IP is known.
     - name: Check the domain's DNS zone and name servers
+      id: dnscheck
       if: ${{ github.event.inputs.action == 'deploy' && github.event.inputs.domain != '' }}
       env:
         DOMAIN: ${{ github.event.inputs.domain }}
@@ -248,6 +249,13 @@ jobs:
           tld="${zone##*.}"
           tld_ns=$(dig +short NS "$tld." @1.1.1.1 | head -n 1)
           got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          # Just changed at the registrar? The TLD can take a little while: re-check for about a minute.
+          for i in 1 2 3 4; do
+            [[ "$got" == "$want" ]] && break
+            echo "Name servers don't match yet - checking again in 15 s ($i/4)"
+            sleep 15
+            got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          done
           echo "================================================================"
           echo " Name servers of the $where for $zone:"
           for ns in $want; do echo "   $ns"; done
@@ -276,10 +284,25 @@ jobs:
         ZONE_ID="" ZONE_NAME=""
         NAME="$FQDN"
         while [[ "$NAME" == *.* ]]; do
-          ZONE_ID=$(aws route53 list-hosted-zones-by-name --dns-name "$NAME." \
-            --query "HostedZones[?Name=='$NAME.' && Config.PrivateZone==\`false\`].Id | [0]" --output text)
-          if [[ -n "$ZONE_ID" && "$ZONE_ID" != "None" ]]; then ZONE_NAME="$NAME"; break; fi
-          ZONE_ID=""; NAME="${NAME#*.}"
+          IDS=$(aws route53 list-hosted-zones-by-name --dns-name "$NAME." \
+            --query "HostedZones[?Name=='$NAME.' && Config.PrivateZone==\`false\`].Id" --output text | tr '\t' '\n' | grep -v '^None$' | grep -v '^$' || true)
+          if [[ -n "$IDS" ]]; then
+            ZONE_NAME="$NAME"
+            ZONE_ID=$(echo "$IDS" | head -n 1)
+            if (( $(echo "$IDS" | wc -l) > 1 )); then
+              # Route 53 allows several zones with the same name, each with other name servers. Use the
+              # one the registrar points to, so the name servers set at Hostinger keep working.
+              echo "Found $(echo "$IDS" | wc -l) hosted zones named $NAME: $(echo $IDS)"
+              TLD_NS=$(dig +short NS "${NAME##*.}." @1.1.1.1 | head -n 1)
+              DELEGATED=$(dig +norec +noall +authority NS "$NAME" @"$TLD_NS" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+              for id in $IDS; do
+                NSS=$(aws route53 get-hosted-zone --id "${id#/hostedzone/}" --query "DelegationSet.NameServers" --output text | tr '\t' '\n' | tr 'A-Z' 'a-z' | sed 's/\.$//' | sort -u)
+                if [[ -n "$DELEGATED" && "$NSS" == "$DELEGATED" ]]; then ZONE_ID="$id"; echo "Using $id - the zone Hostinger points to"; break; fi
+              done
+            fi
+            break
+          fi
+          NAME="${NAME#*.}"
         done
         if [[ -z "$ZONE_ID" ]]; then
           echo "No Route 53 hosted zone for $FQDN - creating it"
@@ -292,6 +315,8 @@ jobs:
         ZONE_ID="${ZONE_ID#/hostedzone/}"
         echo "Hosted zone: $ZONE_NAME ($ZONE_ID)"
         ZONE_NS=$(aws route53 get-hosted-zone --id "$ZONE_ID" --query "DelegationSet.NameServers" --output text | tr '\t' '\n')
+        echo "zone_id=$ZONE_ID" >> "$GITHUB_OUTPUT"
+        echo "zone_name=$ZONE_NAME" >> "$GITHUB_OUTPUT"
         check_delegation "$ZONE_NAME" "$ZONE_NS" "Route 53 hosted zone $ZONE_ID"
 
     - name: Install Helm
@@ -438,10 +463,13 @@ jobs:
       env:
         FQDN: ${{ steps.ingress.outputs.fqdn }}
         LB_HOST: ${{ steps.ingress.outputs.lb_host }}
+        CHECKED_ZONE_ID: ${{ steps.dnscheck.outputs.zone_id }}
+        CHECKED_ZONE_NAME: ${{ steps.dnscheck.outputs.zone_name }}
       run: |
-        # Use the closest hosted zone that contains the domain; create one for the domain if there is none.
-        ZONE_ID="" ZONE_NAME=""
+        # The zone the DNS check found (the one Hostinger points to); else the closest one / a new one.
+        ZONE_ID="$CHECKED_ZONE_ID" ZONE_NAME="$CHECKED_ZONE_NAME"
         NAME="$FQDN"
+        [[ -n "$ZONE_ID" ]] && NAME=""
         while [[ "$NAME" == *.* ]]; do
           ZONE_ID=$(aws route53 list-hosted-zones-by-name --dns-name "$NAME." \
             --query "HostedZones[?Name=='$NAME.' && Config.PrivateZone==\`false\`].Id | [0]" --output text)
