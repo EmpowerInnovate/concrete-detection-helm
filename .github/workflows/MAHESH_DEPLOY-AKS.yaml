@@ -221,7 +221,6 @@ jobs:
 
     - name: Configure kubectl for AKS
       id: aks
-      env:
       run: |
         CLUSTER_NAME="${{ github.event.inputs.aks_cluster_name }}"
         RG="${{ github.event.inputs.aks_resource_group }}"
