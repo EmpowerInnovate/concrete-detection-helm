@@ -390,6 +390,8 @@ export class GitHubActions {
     if (!res || !res.ok()) return '';
     const run = (await res.json().catch(() => ({}))) as { status?: string; conclusion?: string | null };
     if (run.status !== 'completed') {
+      // A step can already have failed while the run is still finishing (cleanup steps): report it now.
+      if (run.status === 'in_progress' && (await this.failedSteps(`${this.repoUrl}/actions/runs/${runId}`)).length) return 'Failure';
       return run.status === 'in_progress' ? 'In progress' : run.status === 'queued' ? 'Queued' : run.status ? 'Waiting' : '';
     }
     const byConclusion: Record<string, string> = {
@@ -444,14 +446,14 @@ export class GitHubActions {
     return text.match(statusRe)?.[1] ?? '';
   }
 
-  /** Checks every 30 s until the run finishes; returns Success / Failure / Cancelled ... */
+  /** Checks every 10 s until the run finishes or a step fails; returns Success / Failure / Cancelled ... */
   async waitForRun(runUrl: string, timeoutMs: number): Promise<string> {
     const finished = /^(Success|Failure|Cancelled|Skipped|Timed out|Startup failure)$/i;
     const runId = runUrl.match(/\/runs\/(\d+)/)?.[1] ?? '';
     const workflowUrl = this.workflowPageOf.get(runUrl);
     const deadline = Date.now() + timeoutMs;
     let last = '';
-    console.log(`  Following ${runUrl} (checks every 30 s)`);
+    console.log(`  Following ${runUrl} (checks every 10 s, stops at the first failure)`);
     while (Date.now() < deadline) {
       let status = await this.statusFromApi(runId);
       if (!status && workflowUrl) {
@@ -467,7 +469,7 @@ export class GitHubActions {
         await this.page.goto(runUrl, { waitUntil: 'domcontentloaded' }).catch(() => {}); // leave the run open for the report
         return status;
       }
-      await this.page.waitForTimeout(30_000);
+      await this.page.waitForTimeout(10_000);
     }
     throw new Error(`Run did not finish within ${Math.round(timeoutMs / 60_000)} min (last status: ${last || 'unknown'}): ${runUrl}`);
   }

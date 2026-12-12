@@ -253,6 +253,13 @@ jobs:
             echo "FQDN=$FQDN" >> "$GITHUB_ENV"
             exit 0
           fi
+          n=$(kubectl get events -n ingress-nginx --field-selector involvedObject.name=ingress-nginx-controller,reason=SyncLoadBalancerFailed \
+                -o jsonpath='{range .items[*]}{.count}{"\n"}{end}' 2>/dev/null | sort -n | tail -n 1)
+          if (( ${n:-0} >= 3 )); then
+            echo "::error::DigitalOcean refused to create the load balancer ${n} times - stopping now (events below)."
+            kubectl describe svc ingress-nginx-controller -n ingress-nginx | sed -n '/Events:/,$p' || true
+            exit 1
+          fi
           echo "Waiting for LoadBalancer IP to be assigned... (attempt $i/60)"
           sleep 5
         done

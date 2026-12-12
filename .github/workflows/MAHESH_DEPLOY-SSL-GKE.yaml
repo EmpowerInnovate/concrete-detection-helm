@@ -245,7 +245,36 @@ jobs:
         helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
           --namespace ingress-nginx --create-namespace \
           --set controller.service.loadBalancerIP="$IP" \
-          --wait --timeout 10m || {
+          --timeout 10m
+        # Wait for the controller and its load balancer, but stop as soon as the cloud keeps refusing the
+        # load balancer or the controller pod can't start - instead of sitting out the full 10 minutes.
+        wait_for_ingress() {
+          local end=$((SECONDS + 600)) addr ready n
+          while (( SECONDS < end )); do
+            addr=$(kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)
+            ready=$(kubectl get deploy ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
+            if [[ -n "$addr" && "${ready:-0}" -ge 1 ]]; then
+              echo "Ingress controller ready, load balancer: $addr"
+              return 0
+            fi
+            n=$(kubectl get events -n ingress-nginx --field-selector involvedObject.name=ingress-nginx-controller,reason=SyncLoadBalancerFailed \
+                  -o jsonpath='{range .items[*]}{.count}{"\n"}{end}' 2>/dev/null | sort -n | tail -n 1)
+            if (( ${n:-0} >= 3 )); then
+              echo "The cloud refused to create the load balancer ${n} times - stopping now instead of waiting longer."
+              return 1
+            fi
+            if kubectl get pods -n ingress-nginx -l app.kubernetes.io/component=controller \
+                 -o jsonpath='{.items[*].status.containerStatuses[*].state.waiting.reason}' 2>/dev/null \
+                 | grep -qE 'ImagePullBackOff|ErrImagePull|CrashLoopBackOff|CreateContainerConfigError'; then
+              echo "The ingress controller pod cannot start - stopping now instead of waiting longer."
+              return 1
+            fi
+            echo "Waiting for the ingress controller and its load balancer... (address: ${addr:-none}, ready pods: ${ready:-0})"
+            sleep 10
+          done
+          return 1
+        }
+        wait_for_ingress || {
           # Helm only says "context deadline exceeded". Show why the controller or its load balancer is not ready.
           echo "::group::ingress-nginx diagnostics"
           kubectl get nodes -o wide || true
@@ -261,7 +290,7 @@ jobs:
           elif grep -qi "Forbidden\|PERMISSION_DENIED\|permission" <<<"$EVENTS"; then
             echo "::error::GKE is not allowed to create the load balancer (see events above)."
           else
-            echo "::error::ingress-nginx did not become ready in 10 minutes on GKE. See the diagnostics above (pods Pending = not enough nodes/CPU; service <pending> = load balancer not created - its events say why)."
+            echo "::error::ingress-nginx did not become ready on GKE. See the diagnostics above (pods Pending = not enough nodes/CPU; service <pending> = load balancer not created - its events say why)."
           fi
           exit 1
         }
