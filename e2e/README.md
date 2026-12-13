@@ -126,12 +126,12 @@ How the files combine:
 
 Set `INFRA_E2E_DIR` in `.env` to the infra repo's `e2e` folder (it's in `.env.example` already). Then every value you leave **empty** in `.env.<cloud>` is taken from the infra repo, from the cluster that repo created:
 
-| Cloud | From the infra repo's settings | From the infra repo's `output/` |
+| Cloud | From the infra repo's settings (full names; older short names still read) | From the infra repo's `output/` |
 | --- | --- | --- |
-| GKE | `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE`, `SA_ID` | `<SA_ID>-key.json.b64` (e.g. `crack-detection-deployer`, from `npm run gcp:credentials`) → `GCP_SA_KEY_FILE` |
+| GKE | `GCP_PROJECT_ID`, `GCP_CLUSTER_NAME`, `GCP_CLUSTER_ZONE`, `GCP_SERVICE_ACCOUNT_ID` | `<service account>-key.json.b64` (e.g. `crack-detection-deployer`, from `npm run gcp:credentials`) → `GCP_SA_KEY_FILE` |
 | EKS | `AWS_CLUSTER_NAME`, `AWS_REGION` | `aws-credentials.json` → `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (the IAM user that created the cluster) |
-| AKS | `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_RESOURCE_GROUP` (default `<cluster>-rg`) | `azure-credentials.json` → `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET` |
-| DOKS | `DO_CLUSTER_NAME` | `do-credentials.json` → `DO_TOKEN` |
+| AKS | `AZURE_CLUSTER_NAME`, `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_RESOURCE_GROUP` (default `<cluster>-rg`) | `azure-credentials.json` → `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET` |
+| DOKS | `DIGITALOCEAN_CLUSTER_NAME` (in `.env.<profile>.digitalocean`) | `digitalocean-credentials.json` → `DO_TOKEN` |
 
 - **Your values win:** a value you set in this repo is never replaced. The run logs where each value came from:
   ```
@@ -141,8 +141,8 @@ Set `INFRA_E2E_DIR` in `.env` to the infra repo's `e2e` folder (it's in `.env.ex
     GCP_SA_KEY_FILE = .../output/empowerinnovate-sa-key.json.b64   <- infra output/ (admin account empowerinnovate-sa)
   ```
 - **`INFRA_PROFILE`:** the `PROFILE` you used in the infra repo. It reads `.env.<profile>.<cloud>` and `output/<profile>/` there.
-- **GKE key:** the infra repo's single cluster service account (`SA_ID`, e.g. `crack-detection-deployer`). Its roles (Kubernetes Engine Admin, Compute Admin, Service Account User, Storage Admin, DNS Administrator) cover the app deploy as well. With `NEW_KEY=true` there, every `npm run gcp:credentials` writes a fresh key, and this repo always reads the current one.
-- **Credentials don't exist yet:** create them in the infra repo first (`npm run gcp:credentials`, `aws:credentials`, `az:credentials` or `do:credentials`). The deploy stops and tells you which command to run.
+- **GKE key:** the infra repo's single cluster service account (`GCP_SERVICE_ACCOUNT_ID`, e.g. `crack-detection-deployer`). Its roles (Kubernetes Engine Admin, Compute Admin, Service Account User, Storage Admin, DNS Administrator) cover the app deploy as well. With `GCP_NEW_KEY=true` there, every `npm run gcp:credentials` writes a fresh key, and this repo always reads the current one.
+- **Credentials don't exist yet:** create them in the infra repo first (`npm run gcp:credentials`, `aws:credentials`, `azure:credentials` or `digitalocean:credentials`). The deploy stops and tells you which command to run.
 
 ### Accounts (profiles), shared with the infra repo
 
@@ -155,6 +155,20 @@ npm run deploy:aks        # Mahesh's AKS cluster, Mahesh's service principal
 PROFILE=piyush npm run deploy:eks   # one command on another account, without switching
 ```
 
+Each profile has its own settings files, the same layout as the infra repo (details: [PROFILES.md](PROFILES.md)):
+
+| File | What |
+| --- | --- |
+| `.env.<profile>` | Shared Helm settings (GitHub repo, image tag, TLS, infra link) |
+| `.env.<profile>.<cloud>` | One cloud's Helm settings, e.g. `.env.mahesh.aws`: `DOMAIN`, `BUILD_IMAGES` |
+
+Create them once, for every profile the infra repo has (existing files are kept):
+
+```bash
+npm run profile:create          # all profiles: .env.mahesh, .env.mahesh.gcp|aws|azure|do, .env.piyush, ...
+npm run profile:create mahesh   # or one profile
+```
+
 A typical new account, start to finish:
 
 ```bash
@@ -162,7 +176,8 @@ A typical new account, start to finish:
 npm run use mahesh
 npm run azure:all
 
-# this repo (e2e/): nothing to copy or edit
+# this repo (e2e/): the profile's settings files (once), then deploy
+npm run profile:create mahesh
 npm run deploy:aks
 ```
 
@@ -171,7 +186,7 @@ Every deploy starts with a banner showing the account and the files used:
 ```
 ========================================================================
   ACCOUNT PROFILE: mahesh   (chosen by infra e2e/.profile (npm run use))
-  Settings: .env.example + .env.azure.example
+  Settings: .env.mahesh + .env.mahesh.azure
 ========================================================================
 Infra repo: …/concrete-detection-infra/e2e  (profile mahesh: .env.mahesh.*, output/mahesh/)
   AZ_CLUSTER_NAME = crack-detection-cluster   <- infra .env.mahesh.azure
@@ -180,7 +195,8 @@ Infra repo: …/concrete-detection-infra/e2e  (profile mahesh: .env.mahesh.*, ou
 
 - **No guessing:** with no profile chosen, or a profile that has no cluster or credentials for that cloud in the infra repo, the run stops before touching GitHub and prints the exact infra command to run (e.g. `PROFILE=mahesh npm run aws:all`).
 - **Nothing to rename per account:** without a domain every cloud serves on `<ip>.sslip.io`, so there are no globally unique names to clash (the old Azure `cloudapp.azure.com` label is not used any more). The infra repo derives its state bucket and storage account names from the account.
-- **Your own settings stay optional:** `.env.<profile>.<cloud>` or `.env.<cloud>` override the templates (e.g. a `DOMAIN` in `.env.<profile>.<cloud>`), and anything set there wins over the infra values.
+- **Account values are never in these files:** cluster, region, project, subscription, keys and tokens come from the infra repo's profile. Leave them empty; anything you do set in `.env.<profile>.<cloud>` wins over the infra value.
+- **Fallback:** without profile files the shared `.env` / `.env.<cloud>` (account values ignored) and then the `.example` templates are used.
 - **A domain can point to one account at a time.** That's DNS itself, not these tests. With `DOMAIN` set, the account you deploy to creates its own DNS zone, and the domain only works once the registrar (Hostinger) points to that zone. For another account either move the nameservers or deploy without a domain (served on `<ip>.sslip.io`, with a valid certificate).
 - **Teardown per account:** `npm run uninstall:aks` (or `uninstall:eks`) here, then `npm run azure:cluster:destroy` (or `aws:cluster:destroy`) in the infra repo, with the same active profile.
 
@@ -250,7 +266,7 @@ npm run test:gke
 **Tear down:**
 ```bash
 npm run uninstall:eks    # EKS / AKS: remove the app (and its load balancer) first
-# then in the infra repo: npm run gcp:cluster:destroy | aws:cluster:destroy | azure:cluster:destroy | do:cluster:destroy
+# then in the infra repo: npm run gcp:cluster:destroy | aws:cluster:destroy | azure:cluster:destroy | digitalocean:cluster:destroy
 ```
 
 ---
