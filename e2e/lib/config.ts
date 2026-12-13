@@ -60,6 +60,24 @@ export const deployCfg = {
 };
 
 /** Cluster-name variable per cloud - the same names the infra repo uses. */
+/** The deploy workflow of each cloud in .github/workflows/ (DEPLOY_WORKFLOW_FILE overrides it). */
+const WORKFLOW_OF: Record<Provider, string> = { gke: 'deploy-gke.yaml', eks: 'deploy-eks.yaml', aks: 'deploy-aks.yaml', do: 'deploy-do.yaml' };
+/** Old workflow file names, still found in older settings files: mapped to the new ones. */
+const RENAMED_WORKFLOWS: Record<string, string> = {
+  'MAHESH_DEPLOY-SSL-GKE.yaml': 'deploy-gke.yaml',
+  'MAHESH_DEPLOY-EKS.yaml': 'deploy-eks.yaml',
+  'MAHESH_DEPLOY-AKS.yaml': 'deploy-aks.yaml',
+  'MAHESH_DEPLOY-SSL-DO.yaml': 'deploy-do.yaml',
+};
+function workflowFileOf(provider: Provider): string {
+  const set = val('DEPLOY_WORKFLOW_FILE');
+  if (!set) return WORKFLOW_OF[provider];
+  if (RENAMED_WORKFLOWS[set]) {
+    console.log(`Note: DEPLOY_WORKFLOW_FILE=${set} was renamed to ${RENAMED_WORKFLOWS[set]} - using that (update or remove the line).`);
+    return RENAMED_WORKFLOWS[set];
+  }
+  return set;
+}
 const CLUSTER_VAR: Record<Provider, string> = { gke: 'CLUSTER_NAME', eks: 'AWS_CLUSTER_NAME', aks: 'AZ_CLUSTER_NAME', do: 'DO_CLUSTER_NAME' };
 
 /** Per cloud: `required` must have a value; `present` must be in the file but may be empty. */
@@ -114,7 +132,7 @@ export function loadProviderConfig() {
 
   const missing = [
     ...['GITHUB_REPO', 'IMAGE_TAG'].filter((n) => !val(n)).map((n) => `${n}  (${path.basename(ENV_FILE)})`),
-    ...['DEPLOY_WORKFLOW_FILE', CLUSTER_VAR[provider], ...NEEDS[provider].required].filter((n) => !val(n)).map((n) => `${n}  (${cloudFile})`),
+    ...[CLUSTER_VAR[provider], ...NEEDS[provider].required].filter((n) => !val(n)).map((n) => `${n}  (${cloudFile})`),
     // DOMAIN is optional: empty or missing = serve on <ip>.sslip.io (every cloud).
     ...NEEDS[provider].present.filter((n) => !isSet(n)).map((n) => `${n}  (${cloudFile}, may be empty)`),
     ...(provider === 'gke' && !val('GCP_SA_ID') && !val('GCP_SA_KEY_FILE')
@@ -132,7 +150,7 @@ export function loadProviderConfig() {
   return {
     provider,
     repo: val('GITHUB_REPO'),
-    workflowFile: val('DEPLOY_WORKFLOW_FILE'),
+    workflowFile: workflowFileOf(provider),
     clusterName: val(CLUSTER_VAR[provider]),
     domain: val('DOMAIN'),
     imageTag: val('IMAGE_TAG'),
@@ -174,7 +192,7 @@ function gcpKeyBase64(): string {
 }
 
 /**
- * Inputs for the "Run workflow" form, by input id (from .github/workflows/MAHESH_DEPLOY-*.yaml),
+ * Inputs for the "Run workflow" form, by input id (from .github/workflows/deploy-*.yaml),
  * and which of them are secret (only their length is ever logged).
  */
 export function workflowInputs(c: ReturnType<typeof loadProviderConfig>): { inputs: Record<string, string>; secret: string[] } {

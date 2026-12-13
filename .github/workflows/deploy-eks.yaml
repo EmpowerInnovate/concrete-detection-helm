@@ -1,0 +1,772 @@
+name: Deploy crack-detection to EKS
+
+# Triggered manually from the GitHub Actions tab.
+# Deploys the crack-detection app to an EKS cluster created by the
+# "Deploy Kubernetes Cluster" workflow (provider = aws) in concrete-detection-infra.
+# The app is exposed through an ingress-nginx controller behind an AWS Network Load Balancer.
+# Without a domain (the default) the app is served on https://<ip-with-dashes>.sslip.io/; set the
+# "domain" input to serve it on your own domain instead.
+# The domain is hosted in a Route 53 public hosted zone (created on the first run if missing);
+# an alias A record is pointed at the NLB before the certificate is requested. The registrar
+# (Hostinger) must use that zone's name servers - the run fails and prints them until it does.
+# Clear the "domain" input to serve on a free wildcard-DNS name instead:
+#   <nlb-ip-with-dashes>.sslip.io  (NLB IPs stay fixed for the life of the load balancer)
+# The NLB address keeps serving HTTP.
+#
+# SSL (tls_mode):
+#   letsencrypt         - cert-manager + Let's Encrypt (trusted by all browsers, auto-renewed)
+#   letsencrypt-staging - same, against Let's Encrypt's staging CA (untrusted cert, no rate
+#                         limits) - use it to test issuance before switching to letsencrypt
+#   mkcert              - certificate generated locally with mkcert, read from the repository
+#                         secrets EKS_TLS_CERT / EKS_TLS_KEY (PEM). Trusted only on machines
+#                         that have the mkcert root CA installed
+#   none                - HTTP only
+# The optional repository secret LETSENCRYPT_EMAIL registers the ACME account with an email.
+#
+# Images: by default this workflow builds all three images from this commit and
+# pushes them to Docker Hub under a dedicated EKS tag series (eks-1.0.N, plus
+# eks-latest), then deploys exactly that tag. The eks- prefix keeps these builds
+# separate from the aks- and 1.x.y tags used by the other clouds.
+#
+# Credentials: if aws_access_key_id / aws_secret_access_key are left blank, the
+# repository secrets AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY are used instead.
+# The IAM identity must have access to the cluster. The infra workflow grants
+# cluster-admin to the identity that created the cluster, so the same deployer
+# IAM user works without extra setup. With a domain it also needs Route 53 access
+# (ListHostedZonesByName, CreateHostedZone, GetHostedZone, ChangeResourceRecordSets, GetChange).
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "deploy = install/upgrade the app | uninstall = remove the app, ingress controller (and its NLB) and cert-manager"
+        required: true
+        default: "deploy"
+        type: choice
+        options:
+          - deploy
+          - uninstall
+      aws_access_key_id:
+        description: "[AWS] Access Key ID (leave blank to use secrets.AWS_ACCESS_KEY_ID)"
+        required: false
+        type: string
+      aws_secret_access_key:
+        description: "[AWS] Secret Access Key (leave blank to use secrets.AWS_SECRET_ACCESS_KEY)"
+        required: false
+        type: string
+      aws_region:
+        description: "[AWS] Region of the EKS cluster"
+        required: true
+        default: "us-east-1"
+        type: string
+      eks_cluster_name:
+        description: "[AWS] EKS cluster name"
+        required: true
+        default: "crack-detection-cluster"
+        type: string
+      build_images:
+        description: "Build and push new EKS images (eks-1.0.N) from this commit and deploy them. Uncheck to deploy an existing tag instead."
+        required: true
+        default: true
+        type: boolean
+      image_tag:
+        description: 'Used only when build_images is unchecked: tag to deploy ("auto" = latest eks-1.x.y tag, or an explicit tag e.g. eks-1.0.3)'
+        required: true
+        default: "auto"
+        type: string
+      domain:
+        description: "Domain in a Route 53 hosted zone; an alias A record is pointed at the NLB. Clear it to use <nlb-ip>.sslip.io"
+        required: false
+        default: ""
+        type: string
+      tls_mode:
+        description: "SSL certificate source"
+        required: true
+        default: "letsencrypt"
+        type: choice
+        options:
+          - letsencrypt
+          - letsencrypt-staging
+          - mkcert
+          - none
+
+jobs:
+  EKS-deploy-concrete-detection:
+    name: EKS-deploy-concrete-detection
+    runs-on: ubuntu-latest
+    env:
+      TLS_MODE: ${{ github.event.inputs.tls_mode }}
+      TLS_SECRET: concrete-gallery-tls
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Print input parameters
+      run: |
+        echo "================================================"
+        echo "  Pipeline Input Parameters"
+        echo "================================================"
+        echo "  action               : ${{ github.event.inputs.action }}"
+        echo "  aws_access_key_id    : ${{ github.event.inputs.aws_access_key_id != '' && 'provided' || 'NOT provided (using secrets)' }}"
+        echo "  aws_secret_access_key: ${{ github.event.inputs.aws_secret_access_key != '' && 'provided' || 'NOT provided (using secrets)' }}"
+        echo "  aws_region           : ${{ github.event.inputs.aws_region }}"
+        echo "  eks_cluster_name     : ${{ github.event.inputs.eks_cluster_name }}"
+        echo "  build_images         : ${{ github.event.inputs.build_images }}"
+        echo "  image_tag            : ${{ github.event.inputs.image_tag }}"
+        echo "  domain               : ${{ github.event.inputs.domain != '' && github.event.inputs.domain || '(blank -> <nlb-ip>.sslip.io)' }}"
+        echo "  tls_mode             : ${{ github.event.inputs.tls_mode }}"
+        echo "================================================"
+
+    - name: Log in to DockerHub
+      if: ${{ github.event.inputs.action == 'deploy' }}
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.MAHESH_DOCKER_USERNAME }}
+        password: ${{ secrets.MAHESH_DOCKER_PASSWORD }}
+
+    - name: Resolve Docker Image Tag
+      if: ${{ github.event.inputs.action == 'deploy' }}
+      id: resolve_tag
+      run: |
+        REPO="${{ secrets.MAHESH_DOCKER_USERNAME }}/image-upload-logic"
+        TOKEN=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${REPO}:pull" | jq -r .token)
+        TAGS=$(curl -s -H "Authorization: Bearer $TOKEN" "https://registry-1.docker.io/v2/${REPO}/tags/list" | jq -r '.tags[]' 2>/dev/null || true)
+        LATEST_EKS=$(echo "$TAGS" | grep -E '^eks-1\.[0-9]+\.[0-9]+$' | sed 's/^eks-//' | sort -V | tail -n 1 || true)
+
+        if [[ "${{ github.event.inputs.build_images }}" == "true" ]]; then
+          if [[ -z "$LATEST_EKS" ]]; then
+            NEXT="1.0.1"
+          else
+            IFS='.' read -r major minor patch <<< "$LATEST_EKS"
+            NEXT="${major}.${minor}.$((patch + 1))"
+          fi
+          TAG="eks-${NEXT}"
+          echo "New EKS build tag: $TAG"
+        else
+          INPUT_TAG="${{ github.event.inputs.image_tag }}"
+          if [[ "$INPUT_TAG" == "latest" || "$INPUT_TAG" == "auto" || -z "$INPUT_TAG" ]]; then
+            if [[ -z "$LATEST_EKS" ]]; then
+              echo "::error::No eks-1.x.y images found on Docker Hub. Run with build_images checked first."
+              exit 1
+            fi
+            TAG="eks-${LATEST_EKS}"
+            echo "Resolved latest EKS tag: $TAG"
+          else
+            TAG="$INPUT_TAG"
+            echo "Using specified tag: $TAG"
+          fi
+        fi
+        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Docker Buildx
+      if: ${{ github.event.inputs.action == 'deploy' && github.event.inputs.build_images == 'true' }}
+      uses: docker/setup-buildx-action@v3
+
+    - name: Build and push EKS images
+      if: ${{ github.event.inputs.action == 'deploy' && github.event.inputs.build_images == 'true' }}
+      env:
+        REGISTRY: ${{ secrets.MAHESH_DOCKER_USERNAME }}
+        TAG: ${{ steps.resolve_tag.outputs.tag }}
+      run: |
+        build_push() {
+          local dir="$1" image="$2"
+          echo "Building $REGISTRY/$image:$TAG from buildConcreteDetection/$dir ..."
+          docker build -f "buildConcreteDetection/$dir/dockerfile" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            -t "$REGISTRY/$image:$TAG" \
+            -t "$REGISTRY/$image:eks-latest" \
+            "buildConcreteDetection/$dir"
+          docker push "$REGISTRY/$image:$TAG"
+          docker push "$REGISTRY/$image:eks-latest"
+        }
+        build_push imageUpload          image-upload-logic
+        build_push crackDetection       crack-detection-logic
+        build_push concreteImageGallery concrete-image-gallery-logic
+        echo "Pushed EKS images with tag $TAG (commit $GITHUB_SHA)"
+
+    - name: Verify Docker images exist
+      if: ${{ github.event.inputs.action == 'deploy' }}
+      run: |
+        docker manifest inspect ${{ secrets.MAHESH_DOCKER_USERNAME }}/image-upload-logic:${{ steps.resolve_tag.outputs.tag }} > /dev/null
+        docker manifest inspect ${{ secrets.MAHESH_DOCKER_USERNAME }}/crack-detection-logic:${{ steps.resolve_tag.outputs.tag }} > /dev/null
+        docker manifest inspect ${{ secrets.MAHESH_DOCKER_USERNAME }}/concrete-image-gallery-logic:${{ steps.resolve_tag.outputs.tag }} > /dev/null
+
+    - name: Authenticate to AWS
+      env:
+        INPUT_ACCESS_KEY_ID: ${{ github.event.inputs.aws_access_key_id }}
+        INPUT_SECRET_ACCESS_KEY: ${{ github.event.inputs.aws_secret_access_key }}
+        SECRET_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        SECRET_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        REGION: ${{ github.event.inputs.aws_region }}
+      run: |
+        ACCESS_KEY_ID="${INPUT_ACCESS_KEY_ID:-$SECRET_ACCESS_KEY_ID}"
+        SECRET_ACCESS_KEY="${INPUT_SECRET_ACCESS_KEY:-$SECRET_SECRET_ACCESS_KEY}"
+        echo "::add-mask::$SECRET_ACCESS_KEY"
+        if [[ -z "$ACCESS_KEY_ID" || -z "$SECRET_ACCESS_KEY" ]]; then
+          echo "::error::AWS access key missing: provide it as inputs or set secrets AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY"
+          exit 1
+        fi
+        {
+          echo "AWS_ACCESS_KEY_ID=$ACCESS_KEY_ID"
+          echo "AWS_SECRET_ACCESS_KEY=$SECRET_ACCESS_KEY"
+          echo "AWS_REGION=$REGION"
+          echo "AWS_DEFAULT_REGION=$REGION"
+        } >> "$GITHUB_ENV"
+        export AWS_ACCESS_KEY_ID="$ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$SECRET_ACCESS_KEY" AWS_REGION="$REGION"
+        CALLER_ARN=$(aws sts get-caller-identity --query Arn --output text)
+        echo "AWS CLI authenticated as: $CALLER_ARN"
+
+    - name: Configure kubectl for EKS
+      run: |
+        CLUSTER_NAME="${{ github.event.inputs.eks_cluster_name }}"
+        echo "Fetching credentials for EKS cluster '$CLUSTER_NAME' in region '$AWS_REGION'..."
+        aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
+        if ! kubectl get nodes; then
+          echo "::error::Cannot access the cluster. The IAM identity above needs an EKS access entry - use the IAM user that created the cluster, or add an access entry for this one (EKS console > Access)."
+          exit 1
+        fi
+
+    # Runs first when a domain is set: finds or creates the domain's DNS zone and checks that the registrar
+    # points to it. If not, the run stops in about a minute with the name servers to set at Hostinger,
+    # instead of failing after the whole deploy. The A record is set later, once the ingress IP is known.
+    - name: Check the domain's DNS zone and name servers
+      id: dnscheck
+      if: ${{ github.event.inputs.action == 'deploy' && github.event.inputs.domain != '' }}
+      env:
+        DOMAIN: ${{ github.event.inputs.domain }}
+      run: |
+        # --- shared: check that the registrar (Hostinger) delegates the domain to this zone -------------
+        # Asks the TLD's own name server, so resolver caches don't matter. On a mismatch the run stops
+        # here, before anything is deployed, and prints the name servers to set (log + run summary).
+        check_delegation() {
+          local zone="$1" want="$2" where="$3" tld tld_ns got
+          want=$(echo "$want" | tr 'A-Z' 'a-z' | sed 's/\.$//' | grep -v '^$' | sort -u)
+          if [[ -z "$want" ]]; then
+            echo "::error::Could not read the name servers of the $where for $zone"
+            return 1
+          fi
+          tld="${zone##*.}"
+          tld_ns=$(dig +short NS "$tld." @1.1.1.1 | head -n 1)
+          got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          # Just changed at the registrar? The TLD can take a little while: re-check for about a minute.
+          for i in 1 2 3 4; do
+            [[ "$got" == "$want" ]] && break
+            echo "Name servers don't match yet - checking again in 15 s ($i/4)"
+            sleep 15
+            got=$(dig +norec +noall +authority NS "$zone" @"$tld_ns" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+          done
+          echo "================================================================"
+          echo " Name servers of the $where for $zone:"
+          for ns in $want; do echo "   $ns"; done
+          echo " The registrar currently delegates $zone to: $(echo ${got:-nothing})"
+          echo "================================================================"
+          if [[ "$got" == "$want" ]]; then
+            echo "Delegation OK: $zone -> $(echo $want)"
+            return 0
+          fi
+          {
+            echo "### Action needed: set the name servers of $zone"
+            echo ""
+            echo "At Hostinger: **Domains > $zone > DNS / Nameservers > Change nameservers**, choose custom name servers and enter exactly:"
+            echo ""
+            for ns in $want; do echo "- \`$ns\`"; done
+            echo ""
+            echo "Currently delegated to: $(echo ${got:-nothing})"
+            echo ""
+            echo "Then run this workflow again (the change usually takes a few minutes, sometimes a few hours)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Set these name servers at Hostinger::$zone is delegated to [$(echo ${got:-nothing})], not to the $where. At Hostinger (Domains > $zone > DNS / Nameservers > Change nameservers) set exactly: $(echo $want) - then re-run this workflow. Nothing was deployed."
+          return 1
+        }
+        FQDN="${DOMAIN,,}"; FQDN="${FQDN%.}"
+        # The closest public hosted zone that contains the domain; none = create one for it.
+        ZONE_ID="" ZONE_NAME=""
+        NAME="$FQDN"
+        while [[ "$NAME" == *.* ]]; do
+          IDS=$(aws route53 list-hosted-zones-by-name --dns-name "$NAME." \
+            --query "HostedZones[?Name=='$NAME.' && Config.PrivateZone==\`false\`].Id" --output text | tr '\t' '\n' | grep -v '^None$' | grep -v '^$' || true)
+          if [[ -n "$IDS" ]]; then
+            ZONE_NAME="$NAME"
+            ZONE_ID=$(echo "$IDS" | head -n 1)
+            if (( $(echo "$IDS" | wc -l) > 1 )); then
+              # Route 53 allows several zones with the same name, each with other name servers. Use the
+              # one the registrar points to, so the name servers set at Hostinger keep working.
+              echo "Found $(echo "$IDS" | wc -l) hosted zones named $NAME: $(echo $IDS)"
+              TLD_NS=$(dig +short NS "${NAME##*.}." @1.1.1.1 | head -n 1)
+              DELEGATED=$(dig +norec +noall +authority NS "$NAME" @"$TLD_NS" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort -u)
+              for id in $IDS; do
+                NSS=$(aws route53 get-hosted-zone --id "${id#/hostedzone/}" --query "DelegationSet.NameServers" --output text | tr '\t' '\n' | tr 'A-Z' 'a-z' | sed 's/\.$//' | sort -u)
+                if [[ -n "$DELEGATED" && "$NSS" == "$DELEGATED" ]]; then ZONE_ID="$id"; echo "Using $id - the zone Hostinger points to"; break; fi
+              done
+            fi
+            break
+          fi
+          NAME="${NAME#*.}"
+        done
+        if [[ -z "$ZONE_ID" ]]; then
+          echo "No Route 53 hosted zone for $FQDN - creating it"
+          ZONE_ID=$(aws route53 create-hosted-zone --name "$FQDN" \
+            --caller-reference "crack-detection-$(date +%s)" \
+            --hosted-zone-config Comment="Managed zone for crack detection" \
+            --query "HostedZone.Id" --output text)
+          ZONE_NAME="$FQDN"
+        fi
+        ZONE_ID="${ZONE_ID#/hostedzone/}"
+        echo "Hosted zone: $ZONE_NAME ($ZONE_ID)"
+        ZONE_NS=$(aws route53 get-hosted-zone --id "$ZONE_ID" --query "DelegationSet.NameServers" --output text | tr '\t' '\n')
+        echo "zone_id=$ZONE_ID" >> "$GITHUB_OUTPUT"
+        echo "zone_name=$ZONE_NAME" >> "$GITHUB_OUTPUT"
+        check_delegation "$ZONE_NAME" "$ZONE_NS" "Route 53 hosted zone $ZONE_ID"
+
+    - name: Install Helm
+      run: |
+        curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+    - name: Ensure NGINX Ingress Controller is installed (EKS)
+      if: ${{ github.event.inputs.action == 'deploy' }}
+      id: ingress
+      env:
+        DOMAIN: ${{ github.event.inputs.domain }}
+      run: |
+        helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+        helm repo update
+        # aws-load-balancer-type=nlb: a Network Load Balancer, whose IPs stay fixed (a Classic ELB's change).
+        # Cross-zone load balancing lets any of the NLB's per-AZ IPs reach the controller pod.
+        helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+          --namespace ingress-nginx --create-namespace \
+          --set-string controller.service.annotations."service\.beta\.kubernetes\.io/aws-load-balancer-type"=nlb \
+          --set-string controller.service.annotations."service\.beta\.kubernetes\.io/aws-load-balancer-cross-zone-load-balancing-enabled"=true \
+          --timeout 10m
+        # Wait for the controller and its load balancer, but stop as soon as the cloud keeps refusing the
+        # load balancer or the controller pod can't start - instead of sitting out the full 10 minutes.
+        wait_for_ingress() {
+          local end=$((SECONDS + 600)) addr ready n
+          while (( SECONDS < end )); do
+            addr=$(kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)
+            ready=$(kubectl get deploy ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
+            if [[ -n "$addr" && "${ready:-0}" -ge 1 ]]; then
+              echo "Ingress controller ready, load balancer: $addr"
+              return 0
+            fi
+            n=$(kubectl get events -n ingress-nginx --field-selector involvedObject.name=ingress-nginx-controller,reason=SyncLoadBalancerFailed \
+                  -o jsonpath='{range .items[*]}{.count}{"\n"}{end}' 2>/dev/null | sort -n | tail -n 1)
+            if (( ${n:-0} >= 3 )); then
+              echo "The cloud refused to create the load balancer ${n} times - stopping now instead of waiting longer."
+              return 1
+            fi
+            if kubectl get pods -n ingress-nginx -l app.kubernetes.io/component=controller \
+                 -o jsonpath='{.items[*].status.containerStatuses[*].state.waiting.reason}' 2>/dev/null \
+                 | grep -qE 'ImagePullBackOff|ErrImagePull|CrashLoopBackOff|CreateContainerConfigError'; then
+              echo "The ingress controller pod cannot start - stopping now instead of waiting longer."
+              return 1
+            fi
+            echo "Waiting for the ingress controller and its load balancer... (address: ${addr:-none}, ready pods: ${ready:-0})"
+            sleep 10
+          done
+          return 1
+        }
+        wait_for_ingress || {
+          # Helm only says "context deadline exceeded". Show why the controller or its load balancer is not ready.
+          echo "::group::ingress-nginx diagnostics"
+          kubectl get nodes -o wide || true
+          kubectl get pods,svc -n ingress-nginx -o wide || true
+          EVENTS=$(kubectl describe svc ingress-nginx-controller -n ingress-nginx 2>/dev/null | sed -n '/Events:/,$p')
+          echo "$EVENTS"
+          kubectl get events -n ingress-nginx --sort-by=.lastTimestamp 2>/dev/null | tail -n 30 || true
+          echo "::endgroup::"
+          if grep -qi "OperationNotPermitted\|does not support creating load balancers" <<<"$EVENTS"; then
+            echo "::error::AWS has blocked load balancers on this AWS account (OperationNotPermitted - common on new or free-plan accounts). Only AWS can lift it: open a case in AWS Support Center under 'Account and billing' asking to enable Elastic Load Balancing (make sure the account is fully activated with a payment method / on a paid plan). Nothing in the cluster or pipeline can fix this."
+          elif grep -qi "CreateServiceLinkedRole" <<<"$EVENTS"; then
+            echo "::error::The cluster may not create the ELB service-linked role in this AWS account. Run once: aws iam create-service-linked-role --aws-service-name elasticloadbalancing.amazonaws.com - then re-run."
+          elif grep -qi "suitable subnets\|no subnets\|could not find any suitable" <<<"$EVENTS"; then
+            echo "::error::No public subnets are tagged for load balancers. Tag the cluster's public subnets with kubernetes.io/role/elb=1 (the infra repo should do this), then re-run."
+          elif grep -qi "AccessDenied\|UnauthorizedOperation\|not authorized" <<<"$EVENTS"; then
+            echo "::error::The EKS cluster role is not allowed to create the load balancer (see events above)."
+          elif grep -qi "LimitExceeded\|quota\|TooMany" <<<"$EVENTS"; then
+            echo "::error::AWS refused the load balancer because of a quota limit in this account/region (see events above)."
+          else
+            echo "::error::ingress-nginx did not become ready on EKS. See the diagnostics above (pods Pending = not enough nodes/CPU; service <pending> = load balancer not created - its events say why)."
+          fi
+          exit 1
+        }
+        kubectl get svc ingress-nginx-controller -n ingress-nginx
+
+        LB_HOST=""
+        for i in {1..60}; do
+          LB_HOST=$(kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)
+          [[ -n "$LB_HOST" ]] && break
+          echo "Waiting for LoadBalancer hostname... (attempt $i/60)"
+          sleep 5
+        done
+        if [[ -z "$LB_HOST" ]]; then
+          echo "::error::Failed to retrieve the NLB hostname"
+          kubectl describe svc ingress-nginx-controller -n ingress-nginx | sed -n '/Events:/,$p' || true
+          exit 1
+        fi
+        echo "NLB hostname: $LB_HOST"
+        echo "lb_host=$LB_HOST" >> "$GITHUB_OUTPUT"
+
+        # A new NLB's DNS name takes a few minutes to start resolving.
+        LB_IPS=""
+        for i in {1..60}; do
+          LB_IPS=$(dig +short A "$LB_HOST" @1.1.1.1 | grep -E '^[0-9.]+$' | sort -V || true)
+          [[ -n "$LB_IPS" ]] && break
+          echo "Waiting for $LB_HOST to resolve... (attempt $i/60)"
+          sleep 10
+        done
+        if [[ -z "$LB_IPS" ]]; then
+          echo "::error::$LB_HOST did not resolve to any IP"
+          exit 1
+        fi
+        IP=$(echo "$LB_IPS" | head -n 1)
+        echo "NLB IPs: $(echo $LB_IPS)"
+        echo "ip=$IP" >> "$GITHUB_OUTPUT"
+
+        # A new NLB resolves before its targets pass health checks; until then connections time out
+        # and Let's Encrypt's HTTP-01 challenge fails. Wait until every NLB IP answers on port 80.
+        for i in {1..60}; do
+          PENDING=""
+          for ip in $LB_IPS; do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "http://$ip/" || true)
+            [[ "$CODE" == "000" || -z "$CODE" ]] && PENDING="$PENDING $ip"
+          done
+          if [[ -z "$PENDING" ]]; then
+            echo "NLB is serving HTTP on all IPs"
+            break
+          fi
+          echo "Waiting for the NLB to accept connections on:$PENDING... (attempt $i/60)"
+          sleep 10
+        done
+        if [[ -n "$PENDING" ]]; then
+          echo "::error::NLB is not accepting connections on port 80 at:$PENDING"
+          kubectl get pods -n ingress-nginx -o wide || true
+          exit 1
+        fi
+
+        if [[ -z "$DOMAIN" ]]; then
+          # sslip.io answers <a-b-c-d>.sslip.io with a.b.c.d, so no DNS setup is needed.
+          FQDN="${IP//./-}.sslip.io"
+          echo "App domain: $FQDN"
+          echo "fqdn=$FQDN" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        FQDN="${DOMAIN,,}"
+        FQDN="${FQDN%.}"
+        echo "App domain: $FQDN"
+        echo "fqdn=$FQDN" >> "$GITHUB_OUTPUT"
+
+    # DNS must point at the NLB before cert-manager requests the certificate:
+    # Let's Encrypt validates by fetching http://<domain>/.well-known/acme-challenge/...
+    # An apex domain cannot be a CNAME, so the record is a Route 53 alias A record to the NLB.
+    - name: Create/Update Route 53 alias record
+      if: ${{ github.event.inputs.action == 'deploy' && github.event.inputs.domain != '' }}
+      env:
+        FQDN: ${{ steps.ingress.outputs.fqdn }}
+        LB_HOST: ${{ steps.ingress.outputs.lb_host }}
+        CHECKED_ZONE_ID: ${{ steps.dnscheck.outputs.zone_id }}
+        CHECKED_ZONE_NAME: ${{ steps.dnscheck.outputs.zone_name }}
+      run: |
+        # The zone the DNS check found (the one Hostinger points to); else the closest one / a new one.
+        ZONE_ID="$CHECKED_ZONE_ID" ZONE_NAME="$CHECKED_ZONE_NAME"
+        NAME="$FQDN"
+        [[ -n "$ZONE_ID" ]] && NAME=""
+        while [[ "$NAME" == *.* ]]; do
+          ZONE_ID=$(aws route53 list-hosted-zones-by-name --dns-name "$NAME." \
+            --query "HostedZones[?Name=='$NAME.' && Config.PrivateZone==\`false\`].Id | [0]" --output text)
+          if [[ -n "$ZONE_ID" && "$ZONE_ID" != "None" ]]; then
+            ZONE_NAME="$NAME"
+            break
+          fi
+          ZONE_ID=""
+          NAME="${NAME#*.}"
+        done
+        if [[ -z "$ZONE_ID" ]]; then
+          echo "No Route 53 hosted zone for $FQDN. Creating..."
+          ZONE_ID=$(aws route53 create-hosted-zone --name "$FQDN" \
+            --caller-reference "crack-detection-$(date +%s)" \
+            --hosted-zone-config Comment="Managed zone for crack detection" \
+            --query "HostedZone.Id" --output text)
+          ZONE_NAME="$FQDN"
+        fi
+        ZONE_ID="${ZONE_ID#/hostedzone/}"
+        ZONE_NS=$(aws route53 get-hosted-zone --id "$ZONE_ID" --query "DelegationSet.NameServers" --output text | tr '\t' '\n' | tr 'A-Z' 'a-z' | sort)
+        echo "Hosted zone: $ZONE_NAME ($ZONE_ID)"
+        echo "Name servers: $(echo $ZONE_NS)"
+
+        LB_ZONE_ID=$(aws elbv2 describe-load-balancers \
+          --query "LoadBalancers[?DNSName=='$LB_HOST'].CanonicalHostedZoneId | [0]" --output text)
+        if [[ -z "$LB_ZONE_ID" || "$LB_ZONE_ID" == "None" ]]; then
+          echo "::error::Could not find the NLB $LB_HOST in $AWS_REGION"
+          exit 1
+        fi
+
+        cat > change.json <<JSON
+        {
+          "Comment": "crack detection -> ingress-nginx NLB",
+          "Changes": [{
+            "Action": "UPSERT",
+            "ResourceRecordSet": {
+              "Name": "$FQDN.",
+              "Type": "A",
+              "AliasTarget": {
+                "HostedZoneId": "$LB_ZONE_ID",
+                "DNSName": "dualstack.$LB_HOST.",
+                "EvaluateTargetHealth": false
+              }
+            }
+          }]
+        }
+        JSON
+        cat change.json
+        CHANGE_ID=$(aws route53 change-resource-record-sets --hosted-zone-id "$ZONE_ID" \
+          --change-batch file://change.json --query "ChangeInfo.Id" --output text)
+        aws route53 wait resource-record-sets-changed --id "$CHANGE_ID"
+        echo "Alias A record $FQDN -> $LB_HOST is in sync"
+
+        # The registrar must delegate the domain to this zone. Ask the TLD's name server directly,
+        # so resolver caches don't matter.
+        TLD="${ZONE_NAME##*.}"
+        TLD_NS=$(dig +short NS "$TLD." @1.1.1.1 | head -n 1)
+        DELEGATED=$(dig +norec +noall +authority NS "$ZONE_NAME" @"$TLD_NS" | awk '$4=="NS"{print tolower($5)}' | sed 's/\.$//' | sort)
+        if [[ "$DELEGATED" != "$ZONE_NS" ]]; then
+          echo "::error::$ZONE_NAME is delegated to [$(echo ${DELEGATED:-nothing})], not to its Route 53 zone. At the registrar (Hostinger: Domains > $ZONE_NAME > DNS / Nameservers > Change nameservers) set exactly: $(echo $ZONE_NS) - then re-run this workflow."
+          exit 1
+        fi
+        echo "Delegation OK: $ZONE_NAME -> $(echo $ZONE_NS)"
+
+        # Ask the zone's own name server (what Let's Encrypt ends up seeing).
+        NS=$(echo "$ZONE_NS" | head -n 1)
+        LB_IPS=$(dig +short A "$LB_HOST" @1.1.1.1 | grep -E '^[0-9.]+$' || true)
+        for i in {1..30}; do
+          RESOLVED=$(dig +short A "$FQDN" @"$NS" | grep -E '^[0-9.]+$' || true)
+          if [[ -n "$RESOLVED" ]] && grep -qxFf <(echo "$LB_IPS") <<< "$RESOLVED"; then
+            echo "DNS ready: $FQDN -> $(echo $RESOLVED)"
+            exit 0
+          fi
+          echo "Waiting for $FQDN to resolve to the NLB on $NS (got '$(echo ${RESOLVED:-nothing})')... (attempt $i/30)"
+          sleep 10
+        done
+        echo "::error::$FQDN does not resolve to the NLB on $NS"
+        exit 1
+
+    - name: Install cert-manager and Let's Encrypt issuers
+      if: ${{ github.event.inputs.action == 'deploy' && startsWith(github.event.inputs.tls_mode, 'letsencrypt') }}
+      env:
+        ACME_EMAIL: ${{ secrets.LETSENCRYPT_EMAIL }}
+      run: |
+        helm repo add jetstack https://charts.jetstack.io
+        helm repo update
+        helm upgrade --install cert-manager jetstack/cert-manager \
+          --namespace cert-manager --create-namespace \
+          --set crds.enabled=true \
+          --wait --timeout 10m
+
+        issuer() {
+          local name="$1" server="$2"
+          cat <<YAML
+        apiVersion: cert-manager.io/v1
+        kind: ClusterIssuer
+        metadata:
+          name: ${name}
+        spec:
+          acme:
+            server: ${server}
+        ${ACME_EMAIL:+    email: ${ACME_EMAIL}}
+            privateKeySecretRef:
+              name: ${name}-account-key
+            solvers:
+              - http01:
+                  ingress:
+                    ingressClassName: nginx
+        ---
+        YAML
+        }
+        {
+          issuer letsencrypt-prod    https://acme-v02.api.letsencrypt.org/directory
+          issuer letsencrypt-staging https://acme-staging-v02.api.letsencrypt.org/directory
+        } > issuers.yaml
+        cat issuers.yaml
+
+        # The cert-manager webhook can take a few seconds to accept requests after install.
+        for i in {1..12}; do
+          kubectl apply -f issuers.yaml && break
+          echo "cert-manager webhook not ready yet, retrying... (attempt $i/12)"
+          sleep 10
+        done
+        kubectl wait --for=condition=Ready clusterissuer/letsencrypt-prod clusterissuer/letsencrypt-staging --timeout=120s
+
+    - name: Create TLS secret from mkcert certificate
+      if: ${{ github.event.inputs.action == 'deploy' && github.event.inputs.tls_mode == 'mkcert' }}
+      env:
+        TLS_CERT: ${{ secrets.EKS_TLS_CERT }}
+        TLS_KEY: ${{ secrets.EKS_TLS_KEY }}
+        FQDN: ${{ steps.ingress.outputs.fqdn }}
+      run: |
+        if [[ -z "$TLS_CERT" || -z "$TLS_KEY" ]]; then
+          echo "::error::tls_mode=mkcert needs repository secrets EKS_TLS_CERT and EKS_TLS_KEY (PEM contents of: mkcert $FQDN)"
+          exit 1
+        fi
+        printf '%s\n' "$TLS_CERT" > tls.crt
+        printf '%s\n' "$TLS_KEY" > tls.key
+        openssl x509 -in tls.crt -noout -subject -enddate
+        if ! openssl x509 -in tls.crt -noout -checkhost "$FQDN" | grep -q "does match"; then
+          echo "::warning::The mkcert certificate does not cover $FQDN - regenerate it with: mkcert $FQDN"
+        fi
+        # Drop any cert-manager Certificate left from a previous letsencrypt run so it cannot overwrite this secret.
+        kubectl delete certificate "$TLS_SECRET" --ignore-not-found=true 2>/dev/null || true
+        kubectl create secret tls "$TLS_SECRET" --cert=tls.crt --key=tls.key --dry-run=client -o yaml | kubectl apply -f -
+        rm -f tls.crt tls.key
+
+    - name: Deploy Application using Helm on EKS
+      if: ${{ github.event.inputs.action == 'deploy' }}
+      env:
+        FQDN: ${{ steps.ingress.outputs.fqdn }}
+      run: |
+        helm upgrade --install nfs-server ./nfsserverChart
+        kubectl rollout status deployment nfs-server-depl --timeout=180s
+        NFS_CIP=$(kubectl get svc nfs-server-svc-cip -o jsonpath='{.spec.clusterIP}')
+        if [[ -z "$NFS_CIP" ]]; then
+          echo "ERROR: could not discover nfs-server-svc-cip ClusterIP" >&2
+          exit 1
+        fi
+        echo "NFS ClusterIP: $NFS_CIP"
+
+        TLS_ARGS=()
+        if [[ "$TLS_MODE" != "none" ]]; then
+          # hosts[1] is empty: a host-less rule keeps the app reachable over HTTP on the NLB address.
+          TLS_ARGS+=(--set "global.ingress.hosts[0]=$FQDN" --set "global.ingress.hosts[1]="
+                     --set global.ingress.tls.enabled=true --set "global.ingress.tls.secretName=$TLS_SECRET")
+          case "$TLS_MODE" in
+            letsencrypt)         TLS_ARGS+=(--set global.ingress.tls.clusterIssuer=letsencrypt-prod) ;;
+            letsencrypt-staging) TLS_ARGS+=(--set global.ingress.tls.clusterIssuer=letsencrypt-staging) ;;
+          esac
+          # A Certificate left over from a failed run is in cert-manager's retry backoff (an hour or more).
+          # Delete it so the ingress annotation recreates it and a fresh order starts now.
+          if kubectl get certificate "$TLS_SECRET" >/dev/null 2>&1 && \
+             [[ "$(kubectl get certificate "$TLS_SECRET" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" != "True" ]]; then
+            echo "Deleting not-ready Certificate $TLS_SECRET from a previous run"
+            kubectl delete certificate "$TLS_SECRET" --ignore-not-found=true
+          fi
+        else
+          kubectl delete certificate "$TLS_SECRET" --ignore-not-found=true 2>/dev/null || true
+        fi
+
+        helm upgrade --install master-chart ./masterChart \
+          -f ./masterChart/values-aws.yaml \
+          "${TLS_ARGS[@]}" \
+          --set pv-chart.nfsCIP="$NFS_CIP" \
+          --set global.registry="${{ secrets.MAHESH_DOCKER_USERNAME }}" \
+          --set global.imageUploadImage="image-upload-logic:${{ steps.resolve_tag.outputs.tag }}" \
+          --set global.crackDetectionImage="crack-detection-logic:${{ steps.resolve_tag.outputs.tag }}" \
+          --set global.concreteGalleryImage="concrete-image-gallery-logic:${{ steps.resolve_tag.outputs.tag }}"
+        for d in image-upload-depl crack-detection-depl concrete-image-gallery-depl; do
+          kubectl rollout status deployment "$d" --timeout=300s || {
+            echo "::warning::Deployment $d did not become ready in time"
+            kubectl describe deployment "$d" | tail -20 || true
+            kubectl get pods -o wide || true
+          }
+        done
+
+    - name: Wait for Let's Encrypt certificate
+      if: ${{ github.event.inputs.action == 'deploy' && startsWith(github.event.inputs.tls_mode, 'letsencrypt') }}
+      run: |
+        # cert-manager creates the Certificate from the ingress annotation a few seconds after deploy.
+        for i in {1..30}; do
+          kubectl get certificate "$TLS_SECRET" >/dev/null 2>&1 && break
+          sleep 2
+        done
+        if ! kubectl wait --for=condition=Ready "certificate/$TLS_SECRET" --timeout=10m; then
+          echo "::error::Certificate was not issued. cert-manager diagnostics:"
+          kubectl describe certificate "$TLS_SECRET" || true
+          kubectl get certificaterequest,order,challenge -A || true
+          kubectl describe challenge -A || true
+          exit 1
+        fi
+        kubectl get certificate "$TLS_SECRET"
+
+    - name: Verify and summarize deployment
+      if: ${{ github.event.inputs.action == 'deploy' }}
+      env:
+        IP: ${{ steps.ingress.outputs.ip }}
+        LB_HOST: ${{ steps.ingress.outputs.lb_host }}
+        FQDN: ${{ steps.ingress.outputs.fqdn }}
+        TAG: ${{ steps.resolve_tag.outputs.tag }}
+      run: |
+        if [[ "$TLS_MODE" == "none" ]]; then
+          BASE="http://$FQDN"
+        else
+          BASE="https://$FQDN"
+          if [[ "$TLS_MODE" == "letsencrypt" ]]; then
+            # Real certificate: the HTTPS request must pass normal certificate verification.
+            # ingress-nginx needs a little time to pick up the freshly issued secret (it serves its
+            # self-signed default cert until then), so poll. --resolve pins the name to the NLB IP
+            # so the runner's DNS cache cannot interfere.
+            OK=""
+            for i in {1..36}; do
+              if ERR=$(curl -sS -o /dev/null --max-time 15 --resolve "$FQDN:443:$IP" "$BASE/" 2>&1); then
+                OK=1
+                break
+              fi
+              echo "HTTPS not ready yet (attempt $i/36): $ERR"
+              sleep 5
+            done
+            if [[ -z "$OK" ]]; then
+              echo "::error::HTTPS check against $BASE failed: $ERR"
+              exit 1
+            fi
+            echo "HTTPS verified with a trusted certificate."
+          else
+            echo "::notice::$TLS_MODE certificate is not publicly trusted - browsers without the matching root CA will warn."
+          fi
+          echo "Served certificate:"
+          echo | openssl s_client -connect "$IP:443" -servername "$FQDN" 2>/dev/null | openssl x509 -noout -subject -issuer -enddate || true
+        fi
+        echo "================================================"
+        echo "Deployment Successful on EKS!"
+        echo "  NLB hostname: $LB_HOST"
+        echo "  NLB IP      : $IP"
+        echo "  Domain      : $FQDN"
+        echo "  TLS mode    : $TLS_MODE"
+        echo "  Image tag   : $TAG"
+        echo "  Gallery URL : $BASE/"
+        echo "  Upload URL  : $BASE/upload"
+        echo "  (plain NLB) : http://$LB_HOST/"
+        echo "================================================"
+        {
+          echo "### Crack detection deployed to EKS"
+          echo ""
+          echo "- Gallery: $BASE/"
+          echo "- Upload: $BASE/upload"
+          echo "- Plain NLB (HTTP): http://$LB_HOST/"
+          echo "- TLS mode: \`$TLS_MODE\`"
+          echo "- Image tag: \`$TAG\`"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Uninstall Application from EKS
+      if: ${{ github.event.inputs.action == 'uninstall' }}
+      run: |
+        LB_HOST=$(kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)
+        helm uninstall master-chart --wait || true
+        helm uninstall nfs-server --wait || true
+        helm uninstall ingress-nginx -n ingress-nginx --wait || true
+        kubectl delete secret "$TLS_SECRET" --ignore-not-found=true || true
+        kubectl delete clusterissuer letsencrypt-prod letsencrypt-staging --ignore-not-found=true 2>/dev/null || true
+        helm uninstall cert-manager -n cert-manager --wait || true
+        kubectl delete pv concrete-images-pv-nfs mypvc --ignore-not-found=true || true
+
+        # The NLB is deleted asynchronously; a leftover NLB blocks VPC deletion when the cluster is destroyed.
+        if [[ -n "$LB_HOST" ]]; then
+          for i in {1..30}; do
+            LEFT=$(aws elbv2 describe-load-balancers --query "LoadBalancers[?DNSName=='$LB_HOST'].LoadBalancerName" --output text || true)
+            if [[ -z "$LEFT" || "$LEFT" == "None" ]]; then
+              echo "NLB $LB_HOST deleted."
+              break
+            fi
+            echo "Waiting for NLB $LEFT to be deleted... (attempt $i/30)"
+            sleep 10
+          done
+        fi
+        echo "Remaining resources:"
+        kubectl get all -A | grep -v kube-system || true

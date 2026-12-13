@@ -39,10 +39,10 @@ You never put a password in a file. `npm run auth` opens Chrome, and you sign in
 | Command | What it does |
 | --- | --- |
 | `npm run deploy` | Deploy to the cloud set in `DEPLOY_PROVIDER` in `.env` |
-| `npm run deploy:gke` | Deploy to the **GKE** cluster (`MAHESH_DEPLOY-SSL-GKE.yaml`) |
-| `npm run deploy:eks` | Deploy to the **EKS** cluster (`MAHESH_DEPLOY-EKS.yaml`) |
-| `npm run deploy:aks` | Deploy to the **AKS** cluster (`MAHESH_DEPLOY-AKS.yaml`) |
-| `npm run deploy:do` | Deploy to the **DigitalOcean** cluster (`MAHESH_DEPLOY-SSL-DO.yaml`) |
+| `npm run deploy:gke` | Deploy to the **GKE** cluster (`deploy-gke.yaml`) |
+| `npm run deploy:eks` | Deploy to the **EKS** cluster (`deploy-eks.yaml`) |
+| `npm run deploy:aks` | Deploy to the **AKS** cluster (`deploy-aks.yaml`) |
+| `npm run deploy:do` | Deploy to the **DigitalOcean** cluster (`deploy-do.yaml`) |
 
 Every deploy command runs these steps in order:
 
@@ -255,13 +255,7 @@ npm run uninstall:eks    # EKS / AKS: remove the app (and its load balancer) fir
 
 ---
 
-## 6. Run the app checks in GitHub Actions
-
-Actions → **Mahesh-E2E Playwright crack detection** → Run workflow, then pick a `target` (`all`, `eks`, `aks` or `do`) or a `base_url`. The HTML report is attached to the run as the `playwright-report` artifact. CI has no settings files and no default domains: pass a `base_url`.
-
----
-
-## 7. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
