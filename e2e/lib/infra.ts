@@ -14,18 +14,19 @@ import { PROFILE, infraProfiles, requireProfile, type Provider } from './env';
  * It reads that repo's profile exactly as the infra tests do - .env.<profile> + .env.<profile>.<cloud> -
  * and the credentials those tests saved in output/<profile>/:
  *
- *   gke  .env.<p>.gcp     GCP_PROJECT_ID, CLUSTER_NAME, GCP_CLUSTER_ZONE, SA_ID
- *                         output/<p>/<SA_ID>-key.json.b64   (npm run gcp:credentials / gcp:all)
+ *   gke  .env.<p>.gcp     GCP_PROJECT_ID, GCP_CLUSTER_NAME, GCP_CLUSTER_ZONE, GCP_SERVICE_ACCOUNT_ID
+ *                         output/<p>/<service account>-key.json.b64   (npm run gcp:credentials / gcp:all)
  *   eks  .env.<p>.aws     AWS_CLUSTER_NAME, AWS_REGION      output/<p>/aws-credentials.json
- *   aks  .env.<p>.azure   AZ_CLUSTER_NAME, AZ_SUBSCRIPTION_ID, AZ_TENANT_ID, AZ_RESOURCE_GROUP
+ *   aks  .env.<p>.azure   AZURE_CLUSTER_NAME, AZURE_SUBSCRIPTION_ID, AZURE_TENANT_ID, AZURE_RESOURCE_GROUP
  *                                                           output/<p>/azure-credentials.json
- *   do   .env.<p>.do      DO_CLUSTER_NAME                   output/<p>/do-credentials.json
+ *   do   .env.<p>.digitalocean  DIGITALOCEAN_CLUSTER_NAME      output/<p>/digitalocean-credentials.json
  *
  * The variable names are the same in both repos. A value is only taken when the same variable is
  * empty (or missing) in this repo's settings, so anything you set here wins. Secrets are never printed.
  */
 
-const CLOUD_FILE: Record<Provider, string> = { gke: 'gcp', eks: 'aws', aks: 'azure', do: 'do' };
+// The infra repo names its files and commands with full cloud names (.env.<p>.digitalocean, digitalocean:all).
+const CLOUD_FILE: Record<Provider, string> = { gke: 'gcp', eks: 'aws', aks: 'azure', do: 'digitalocean' };
 
 const expandHome = (p: string) => p.replace(/^~(?=$|\/)/, process.env.HOME ?? '~');
 
@@ -73,7 +74,10 @@ export function readInfra(provider: Provider): InfraLink | null {
   const cloud = CLOUD_FILE[provider];
   const cloudCmd = cloud === 'gcp' ? 'gcp' : cloud;
   const base = `.env.${profile}`;
-  const envFile = path.join(dir, `${base}.${cloud}`);
+  // Older infra checkouts used .env.<p>.do for DigitalOcean.
+  const newFile = path.join(dir, `${base}.${cloud}`);
+  const oldFile = cloud === 'digitalocean' ? path.join(dir, `${base}.do`) : '';
+  const envFile = !fs.existsSync(newFile) && oldFile && fs.existsSync(oldFile) ? oldFile : newFile;
   const env = { ...readEnv(path.join(dir, base)), ...readEnv(envFile) };
   const outputDir = path.join(dir, 'output', profile);
   const infraCmd = (cmd: string) => `PROFILE=${profile} npm run ${cmd}`;
@@ -100,6 +104,8 @@ export function readInfra(provider: Provider): InfraLink | null {
     return readJson(full);
   };
   const e = (k: string, fallback = '') => (env[k] ?? '').trim() || fallback;
+  /** Infra setting by its full name, or its older short name. */
+  const e2 = (k: string, old: string, fallback = '') => e(k) || e(old) || fallback;
 
   const values: Record<string, string> = {};
   const source: Record<string, string> = {};
@@ -115,13 +121,13 @@ export function readInfra(provider: Provider): InfraLink | null {
   switch (provider) {
     case 'gke': {
       set('GCP_PROJECT_ID', e('GCP_PROJECT_ID'), envName);
-      set('CLUSTER_NAME', e('CLUSTER_NAME', 'crack-detection-cluster'), envName);
+      set('CLUSTER_NAME', e2('GCP_CLUSTER_NAME', 'CLUSTER_NAME', 'crack-detection-cluster'), envName);
       set('GCP_CLUSTER_ZONE', e('GCP_CLUSTER_ZONE', 'us-central1-a'), envName);
-      // The infra repo's cluster service account (SA_ID, e.g. crack-detection-deployer) - the same one the
+      // The infra repo's cluster service account (GCP_SERVICE_ACCOUNT_ID, e.g. crack-detection-deployer) - the same one the
       // cluster pipeline uses. Its roles (Kubernetes Engine Admin, Compute Admin, DNS Administrator, ...)
       // cover the app deploy too. npm run gcp:credentials there writes output/<SA_ID>-key.json(.b64).
-      const account = e('SA_ID');
-      if (!account) throw new Error(`SA_ID is empty in ${envName}. Set it there (e.g. crack-detection-deployer) and run ${infraCmd('gcp:credentials')}.`);
+      const account = e2('GCP_SERVICE_ACCOUNT_ID', 'SA_ID');
+      if (!account) throw new Error(`GCP_SERVICE_ACCOUNT_ID is empty in ${envName}. Set it there (e.g. crack-detection-deployer) and run ${infraCmd('gcp:credentials')}.`);
       const b64 = path.join(outputDir, `${account}-key.json.b64`);
       const json = path.join(outputDir, `${account}-key.json`);
       const keyFile = fs.existsSync(b64) ? b64 : fs.existsSync(json) ? json : '';
@@ -144,20 +150,22 @@ export function readInfra(provider: Provider): InfraLink | null {
     }
     case 'aks': {
       const c = creds('azure-credentials.json', 'azure:credentials');
-      const cluster = e('AZ_CLUSTER_NAME', 'crack-detection-cluster');
+      const cluster = e2('AZURE_CLUSTER_NAME', 'AZ_CLUSTER_NAME', 'crack-detection-cluster');
       set('AZ_CLUSTER_NAME', cluster, envName);
-      set('AZ_SUBSCRIPTION_ID', e('AZ_SUBSCRIPTION_ID') || c.subscriptionId, envName);
-      set('AZ_TENANT_ID', e('AZ_TENANT_ID') || c.tenantId, envName);
+      set('AZ_SUBSCRIPTION_ID', e2('AZURE_SUBSCRIPTION_ID', 'AZ_SUBSCRIPTION_ID') || c.subscriptionId, envName);
+      set('AZ_TENANT_ID', e2('AZURE_TENANT_ID', 'AZ_TENANT_ID') || c.tenantId, envName);
       set('AZ_CLIENT_ID', c.clientId, `output/${profile}/azure-credentials.json (${c.appName ?? 'service principal'}, subscription ${c.subscriptionId ?? '?'})`, true);
       set('AZ_CLIENT_SECRET', c.clientSecret, `output/${profile}/azure-credentials.json`, true);
       // The infra pipeline creates "<cluster>-rg" when AZ_RESOURCE_GROUP is empty.
-      set('AZ_RESOURCE_GROUP', e('AZ_RESOURCE_GROUP', `${cluster}-rg`), envName);
+      set('AZ_RESOURCE_GROUP', e2('AZURE_RESOURCE_GROUP', 'AZ_RESOURCE_GROUP', `${cluster}-rg`), envName);
       break;
     }
     case 'do': {
-      set('DO_CLUSTER_NAME', e('DO_CLUSTER_NAME', 'crack-detection-cluster'), envName);
-      const c = creds('do-credentials.json', 'do:credentials');
-      set('DO_TOKEN', c.token, `output/${profile}/do-credentials.json (${c.tokenName ?? 'API token'})`, true);
+      set('DO_CLUSTER_NAME', e2('DIGITALOCEAN_CLUSTER_NAME', 'DO_CLUSTER_NAME', 'crack-detection-cluster'), envName);
+      const credFile = fs.existsSync(path.join(outputDir, 'digitalocean-credentials.json')) || !fs.existsSync(path.join(outputDir, 'do-credentials.json'))
+        ? 'digitalocean-credentials.json' : 'do-credentials.json';
+      const c = creds(credFile, 'digitalocean:credentials');
+      set('DO_TOKEN', c.token, `output/${profile}/${credFile} (${c.tokenName ?? 'API token'})`, true);
       break;
     }
   }

@@ -44,8 +44,8 @@ export function infraProfiles(dir: string): string[] {
   if (!dir || !fs.existsSync(dir)) return [];
   const names = new Set<string>();
   for (const f of fs.readdirSync(dir)) {
-    const m = f.match(/^\.env\.([A-Za-z0-9_-]+)(?:\.(gcp|do|azure|aws))?$/);
-    if (m && m[1] !== 'example' && !['gcp', 'do', 'azure', 'aws'].includes(m[1])) names.add(m[1]);
+    const m = f.match(/^\.env\.([A-Za-z0-9_-]+)(?:\.(gcp|digitalocean|do|azure|aws))?$/);
+    if (m && m[1] !== 'example' && !['gcp', 'digitalocean', 'do', 'azure', 'aws'].includes(m[1])) names.add(m[1]);
   }
   return [...names].sort();
 }
