@@ -1,243 +1,109 @@
-# Technical Architecture & Deployment Guide: Multi-Domain Routing with Hostinger, AWS Route 53 & GCP GKE
+# Deployment & Domain Guide: one chart, four clouds (GKE, EKS, AKS, DOKS)
+
+How the crack-detection app is exposed on each cloud, where its domain lives, and how HTTPS works.
+For running the deploys see [e2e/README.md](e2e/README.md); the clusters come from the infra repo (`concrete-detection-infra`).
 
 ---
 
-## 1. Executive Summary & Architectural Overview
+## 1. Overview
 
-This document provides a comprehensive technical breakdown of how **two distinct domain names**, registered via **Hostinger** and managed across **GCP Cloud DNS** and **AWS Route 53**, route to a **single Static Ingress IP** on Google Kubernetes Engine (GKE), secured by a single **Google-Managed SSL Certificate** (`concrete-gallery-cert`) covering both domains as Subject Alternative Names (SAN).
+- **One Helm chart** (`masterChart/`) for every cloud. Cloud differences are only in `masterChart/values-<cloud>.yaml` (`gcp`, `aws`, `azure`, `digitalocean`) and in the deploy workflow.
+- **One Ingress** (`concrete-gallery-ingress`, ingress class `nginx`): every deploy workflow installs an **ingress-nginx** controller and **cert-manager** on the cluster.
+- **No domain is written in the chart.** Each workflow has a `domain` input and sets `global.ingress.hosts` from it:
+  - **Domain set:** the workflow finds or creates that domain's DNS zone in the cloud's DNS service, points the domain's A record at the ingress address, then requests the certificate.
+  - **Domain empty (default):** the app is served on `https://<ip-with-dashes>.sslip.io/`. sslip.io resolves that name to the IP, so no DNS setup is needed and Let's Encrypt can still issue a real certificate (it doesn't issue normal certificates for a bare IP).
+- **The bare IP keeps serving HTTP**: the workflows add an empty host as a catch-all rule next to the domain.
+
+| Cloud | Workflow | Ingress address | DNS service for a domain |
+| --- | --- | --- | --- |
+| GKE | **Deploy crack-detection to GKE** (`deploy-gke.yaml`) | Reserved regional static IP `concrete-detection-nginx-ip` (survives redeploys) | Cloud DNS zone that contains the domain (created on the first run) |
+| EKS | **Deploy crack-detection to EKS** (`deploy-eks.yaml`) | AWS Network Load Balancer (its IPs stay for the load balancer's life) | Route 53 public hosted zone (created on the first run), alias A record |
+| AKS | **Deploy crack-detection to AKS** (`deploy-aks.yaml`) | Public IP of the controller | Azure DNS zone in resource group `crack-detection-dns-rg`, kept apart from the cluster so its name servers survive cluster rebuilds |
+| DOKS | **Deploy crack-detection to DigitalOcean** (`deploy-do.yaml`) | DigitalOcean load balancer IP | DigitalOcean DNS in one fixed account, the **DNS home** (`dns_do_token`); only its A record is changed |
 
 ---
 
-## 2. End-to-End Multi-Domain Architecture Diagram
-
-### A. High-Level Flowchart (Mermaid)
+## 2. Request flow
 
 ```mermaid
 graph TD
-    subgraph Hostinger["1. Hostinger (Domain Registrar)"]
-        H1["Domain 1: maheshconcretegallery.online<br/>Custom Nameservers ➔ GCP Cloud DNS"]
-        H2["Domain 2: concretecrackgallery.online<br/>Custom Nameservers ➔ AWS Route 53"]
-    end
-
-    subgraph DNSProviders["2. Managed DNS Providers"]
-        subgraph GCPDNS["GCP Cloud DNS Zone"]
-            G1["NS: ns-cloud-a1.googledomains.com ..."]
-            G2["A Record: maheshconcretegallery.online<br/>TTL: 300 ➔ 34.xxx.xxx.xxx"]
-        end
-
-        subgraph AWSDNS["AWS Route 53 Hosted Zone"]
-            A1["NS: ns-xxxx.awsdns-xx.org ..."]
-            A2["A Record: mahesh.concretecrackgallery.online<br/>Simple Routing ➔ 34.xxx.xxx.xxx"]
-        end
-    end
-
-    subgraph GCPInfra["3. GCP Infrastructure & GKE Cluster"]
-        StaticIP["Static Global External IP<br/>concrete-detection-ip (34.xxx.xxx.xxx)"]
-        
-        ManagedCert["Google Managed Certificate<br/>Name: concrete-gallery-cert<br/>Namespace: default<br/>Domains:<br/>- mahesh.concretecrackgallery.online<br/>- maheshconcretegallery.online"]
-        
-        GCEIngress["GKE GCE Load Balancer / Ingress<br/>concrete-gallery-ingress<br/>Namespace: default"]
-        
-        subgraph K8sRouting["4. Kubernetes Path Routing & Services"]
-            Rule1["Host 1: mahesh.concretecrackgallery.online (AWS Domain)"]
-            Rule2["Host 2: maheshconcretegallery.online (GCP Domain)"]
-            
-            GallerySvc["Gallery Service<br/>concrete-image-gallery-svc-lb:8082<br/>Path: /"]
-            UploadSvc["Upload Service<br/>image-upload-svc-lb:8080<br/>Paths: /upload, /uploaded"]
-        end
-    end
-
-    H1 -->|"NS Delegation"| G1
-    H2 -->|"NS Delegation"| A1
-
-    G2 -->|"Resolves to Ingress IP"| StaticIP
-    A2 -->|"Resolves to Ingress IP"| StaticIP
-
-    StaticIP --- GCEIngress
-    ManagedCert ---|"SSL/TLS Certificate Binding"| GCEIngress
-
-    GCEIngress --> Rule1
-    GCEIngress --> Rule2
-
-    Rule1 -->|"Path: /"| GallerySvc
-    Rule1 -->|"Paths: /upload, /uploaded"| UploadSvc
-
-    Rule2 -->|"Path: /"| GallerySvc
-    Rule2 -->|"Paths: /upload, /uploaded"| UploadSvc
+    R["Registrar (Hostinger)<br/>name servers -> the cloud's DNS zone"] --> Z
+    Z["DNS zone<br/>A record: &lt;domain&gt; -> ingress address"] --> LB
+    S["No domain:<br/>&lt;ip-with-dashes&gt;.sslip.io -> same address"] --> LB
+    LB["Cloud load balancer / static IP"] --> N["ingress-nginx controller"]
+    CM["cert-manager<br/>ClusterIssuer letsencrypt-prod"] -->|"TLS secret concrete-gallery-tls"| N
+    N --> I["Ingress concrete-gallery-ingress"]
+    I -->|"/"| G["concrete-image-gallery-svc-lb:8082"]
+    I -->|"/upload, /uploaded"| U["image-upload-svc-lb:8080"]
 ```
+
+The paths are the same on every cloud and for every host:
+
+| Path | Service |
+| --- | --- |
+| `/` | `concrete-image-gallery-svc-lb:8082` (gallery) |
+| `/upload`, `/uploaded` | `image-upload-svc-lb:8080` (upload form and upload handler) |
 
 ---
 
-### B. ASCII Infrastructure Flow Diagram
+## 3. Domains and DNS
 
-```
-+-----------------------------------------------------------------------------------+
-|                            1. HOSTINGER (REGISTRAR)                               |
-|                                                                                   |
-|  [ maheshconcretegallery.online ]              [ concretecrackgallery.online ]    |
-|   Nameservers: ns-cloud-a1.googledomains...     Nameservers: ns-xxxx.awsdns...    |
-+--------------------------+----------------------------------+---------------------+
-                           |                                  |
-                           v                                  v
-+-----------------------------------------------------------------------------------+
-|                            2. MANAGED DNS PROVIDERS                               |
-|                                                                                   |
-|   GCP Cloud DNS (Zone: concrete-zone-1)        AWS Route 53 (Hosted Zone)         |
-|   A Record: maheshconcretegallery.online       A Record: mahesh.concretecrack...  |
-|   Target IP: 34.xxx.xxx.xxx                    Target IP: 34.xxx.xxx.xxx          |
-+--------------------------+----------------------------------+---------------------+
-                           |                                  |
-                           +------------------+---------------+
-                                              |
-                                              v
-+-----------------------------------------------------------------------------------+
-|                        3. GCP GKE INGRESS & SSL CERTIFICATE                       |
-|                                                                                   |
-|                      Static External IP: concrete-detection-ip                    |
-|                                 (34.xxx.xxx.xxx)                                  |
-|                                         |                                         |
-|                 +-----------------------+-----------------------+                 |
-|                 |  Google-Managed Certificate                   |                 |
-|                 |  Name: concrete-gallery-cert                  |                 |
-|                 |  Namespace: default                           |                 |
-|                 |  SAN Domains:                                 |                 |
-|                 |    1. mahesh.concretecrackgallery.online      |                 |
-|                 |    2. maheshconcretegallery.online            |                 |
-|                 +-----------------------+-----------------------+                 |
-|                                         |                                         |
-|                           GKE Ingress (GCE Load Balancer)                         |
-+-----------------------------------------+-----------------------------------------+
-                                          |
-                                          v
-+-----------------------------------------------------------------------------------+
-|                     4. KUBERNETES BACKEND SERVICE ROUTING                         |
-|                                                                                   |
-|   1. AWS Host: mahesh.concretecrackgallery.online                                 |
-|   ├── /         ──► Gallery Svc (:8082)                                           |
-|   ├── /upload   ──► Upload Svc (:8080)                                            |
-|   └── /uploaded ──► Upload Svc (:8080)                                            |
-|                                                                                   |
-|   2. GCP Host: maheshconcretegallery.online                                       |
-|   ├── /         ──► Gallery Svc (:8082)                                           |
-|   ├── /upload   ──► Upload Svc (:8080)                                            |
-|   └── /uploaded ──► Upload Svc (:8080)                                            |
-+-----------------------------------------------------------------------------------+
-```
+- **A domain belongs to one account's DNS.** With account profiles, set `DOMAIN` only in the profile whose account hosts it (e.g. `.env.mahesh.aws`). For another account, move the name servers or deploy without a domain.
+- **First deploy with a new domain:** the workflow creates the zone and stops, printing the name servers to set at Hostinger. After you set them, the next run goes through.
+- **DigitalOcean:** a domain can be in only one DigitalOcean account worldwide. The DNS home account (`dns_do_token`, `DNS_DO_TOKEN` in e2e) keeps the domain; the cluster can be in any account. `action=remove-dns-record` (`npm run dns:remove:do`) deletes only the A record, e.g. before destroying the cluster.
+- **Rights needed with a domain:**
+  - EKS: Route 53 `ListHostedZonesByName`, `CreateHostedZone`, `GetHostedZone`, `ChangeResourceRecordSets`, `GetChange`.
+  - AKS: rights to create the DNS resource group and zone (e.g. Contributor on the subscription).
+  - GKE: DNS Administrator (the infra repo's `crack-detection-deployer` has it).
 
 ---
 
-## 3. Kubernetes Manifest Specifications
+## 4. HTTPS (`tls_mode`)
 
-### A. ManagedCertificate Manifest (`managedcertificate.yaml`)
-```yaml
-apiVersion: networking.gke.io/v1
-kind: ManagedCertificate
-metadata:
-  name: concrete-gallery-cert
-  namespace: default
-spec:
-  domains:
-    - mahesh.concretecrackgallery.online
-    - maheshconcretegallery.online
-```
+| `tls_mode` | Certificate |
+| --- | --- |
+| `letsencrypt` (default) | cert-manager + Let's Encrypt, trusted by all browsers, renewed automatically |
+| `letsencrypt-staging` | Same, against Let's Encrypt's staging CA: untrusted, but no rate limits. Use it to test issuance |
+| `mkcert` | A locally generated certificate from the repository secrets `<CLOUD>_TLS_CERT` / `<CLOUD>_TLS_KEY` (PEM; `GKE_`, `EKS_`, `AKS_`, `DO_`). Trusted only where the mkcert root CA is installed |
+| `none` | HTTP only |
 
-### B. Ingress Manifest (`ingress.yaml`)
-```yaml
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: concrete-gallery-ingress
-  namespace: default
-  annotations:
-    kubernetes.io/ingress.class: "gce"
-    networking.gke.io/managed-certificates: "concrete-gallery-cert"
-    kubernetes.io/ingress.global-static-ip-name: "concrete-detection-ip"
-spec:
-  ingressClassName: "gce"
-  rules:
-    # 1. AWS Route 53 Domain
-    - host: mahesh.concretecrackgallery.online
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: concrete-image-gallery-svc-lb
-                port:
-                  number: 8082
-          - path: /upload
-            pathType: Prefix
-            backend:
-              service:
-                name: image-upload-svc-lb
-                port:
-                  number: 8080
-          - path: /uploaded
-            pathType: Prefix
-            backend:
-              service:
-                name: image-upload-svc-lb
-                port:
-                  number: 8080
-
-    # 2. GCP Domain
-    - host: maheshconcretegallery.online
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: concrete-image-gallery-svc-lb
-                port:
-                  number: 8082
-          - path: /upload
-            pathType: Prefix
-            backend:
-              service:
-                name: image-upload-svc-lb
-                port:
-                  number: 8080
-          - path: /uploaded
-            pathType: Prefix
-            backend:
-              service:
-                name: image-upload-svc-lb
-                port:
-                  number: 8080
-```
+The optional repository secret `LETSENCRYPT_EMAIL` registers the ACME account with an email.
 
 ---
 
-## 4. Verification & Validation Checklist
+## 5. Verification
 
-1. **Verify Git Branch**:
-   ```bash
-   git branch
-   # Should output: * feature/aws-domain-multi-domain-ingress
-   ```
+```bash
+# Render the chart as a workflow would (example: GKE with a domain)
+helm template master-chart ./masterChart -f ./masterChart/values-gcp.yaml \
+  --set "global.ingress.hosts[0]=my-domain.com" --set "global.ingress.hosts[1]="
 
-2. **Verify Helm Chart Template Rendering**:
-   ```bash
-   helm template master-chart ./masterChart -f ./masterChart/values-gcp.yaml
-   ```
+# On the cluster
+kubectl get ingress concrete-gallery-ingress -n default
+kubectl get svc ingress-nginx-controller -n ingress-nginx      # the ingress address
+kubectl get certificate -A                                      # cert-manager: READY should be True
+kubectl describe certificate concrete-gallery-tls -n default    # if it isn't
 
-3. **Verify Ingress & ManagedCertificate Status in GKE Cluster**:
-   ```bash
-   kubectl get ingress concrete-gallery-ingress -n default
-   kubectl describe managedcertificate concrete-gallery-cert -n default
-   ```
+# DNS (with a domain): must return the ingress address
+nslookup my-domain.com
+```
 
-4. **Verify DNS Resolution for Both Domains**:
-   ```bash
-   nslookup mahesh.concretecrackgallery.online
-   nslookup maheshconcretegallery.online
-   ```
-   *Both commands resolve to the exact same Ingress IP (`34.xxx.xxx.xxx`).*
+Then open `https://<domain or ip-with-dashes.sslip.io>/` and `/upload`, or run `npm run test:<cloud>` in `e2e/`.
 
-5. **Verify Endpoint Accessibility over HTTPS**:
-   - `https://mahesh.concretecrackgallery.online/`
-   - `https://maheshconcretegallery.online/`
-   - `https://mahesh.concretecrackgallery.online/upload`
-   - `https://maheshconcretegallery.online/upload`
+---
+
+## 6. Legacy: GKE built-in ingress with a Google-managed certificate
+
+Before ingress-nginx, GKE used the built-in GCE ingress: a global static IP (`concrete-detection-ip`) and a **Google-managed certificate** (`concrete-gallery-cert`) listing every domain as a SAN. It was used to serve two domains (one with name servers in GCP Cloud DNS, one in AWS Route 53) on one IP.
+
+The chart can still render that setup. It is not what the workflows deploy:
+
+```bash
+helm template master-chart ./masterChart -f ./masterChart/values-gcp.yaml \
+  --set global.ingress.className=gce \
+  --set "global.ingress.hosts={domain-one.com,domain-two.com}"
+```
+
+- `className: gce` adds the `kubernetes.io/ingress.class: gce`, `networking.gke.io/managed-certificates` and `kubernetes.io/ingress.global-static-ip-name` annotations (names from `global.certName` and `global.staticIpName`).
+- `managedcertificate.yaml` is rendered only for `provider: gcp` with `className: gce`, and needs at least one domain (`global.ingress.hosts`, else `global.domains`).
+- Each domain's A record must point at the global static IP. The certificate becomes `Active` only after that; `FailedNotVisible` means DNS doesn't point there yet (`kubectl describe managedcertificate concrete-gallery-cert`).

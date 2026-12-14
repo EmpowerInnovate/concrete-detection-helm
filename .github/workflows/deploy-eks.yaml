@@ -2,7 +2,7 @@ name: Deploy crack-detection to EKS
 
 # Triggered manually from the GitHub Actions tab.
 # Deploys the crack-detection app to an EKS cluster created by the
-# "Deploy Kubernetes Cluster" workflow (provider = aws) in concrete-detection-infra.
+# "Deploy AWS (EKS) Cluster" workflow (deploy-aws-cluster.yaml) in concrete-detection-infra.
 # The app is exposed through an ingress-nginx controller behind an AWS Network Load Balancer.
 # Without a domain (the default) the app is served on https://<ip-with-dashes>.sslip.io/; set the
 # "domain" input to serve it on your own domain instead.

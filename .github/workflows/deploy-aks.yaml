@@ -2,7 +2,7 @@ name: Deploy crack-detection to AKS
 
 # Triggered manually from the GitHub Actions tab.
 # Deploys the crack-detection app to an AKS cluster created by the
-# "Deploy Kubernetes Cluster" workflow in concrete-detection-infra.
+# "Deploy Azure (AKS) Cluster" workflow (deploy-azure-cluster.yaml) in concrete-detection-infra.
 # The app is exposed through an ingress-nginx controller with a public IP.
 # Without a domain (the default) it is served on https://<ip-with-dashes>.sslip.io/ (sslip.io
 # resolves that name to the IP, so no DNS setup is needed) - the same as the GKE, EKS and DO workflows.

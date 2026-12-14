@@ -65,6 +65,10 @@ Every deploy command runs these steps in order:
 
 GKE and DigitalOcean workflows have no uninstall. To remove the app there, destroy the cluster from the infra repo.
 
+| Command | What it does |
+| --- | --- |
+| `npm run dns:remove:do` | DigitalOcean with a domain: only delete the domain's A record in the DNS home account (`DNS_DO_TOKEN`), e.g. before destroying the cluster. The domain itself stays for the next deploy |
+
 ### Check an app that's already deployed
 
 | Command | What it checks |
@@ -99,7 +103,7 @@ GKE and DigitalOcean workflows have no uninstall. To remove the app there, destr
 
 ## 4. Settings (`.env` + one file per cloud)
 
-The layout is the same as the infra repo's `e2e/`, and the cluster and cloud variables have the same names there.
+The layout is the same as the infra repo's `e2e/`. The variable names here are this repo's own (`CLUSTER_NAME`, `AZ_…`, `DO_…`); the infra repo uses full cloud names (`GCP_CLUSTER_NAME`, `AZURE_…`, `DIGITALOCEAN_…`), and the infra link (below) maps one to the other.
 
 | File | Read by | Holds |
 | --- | --- | --- |
@@ -107,7 +111,7 @@ The layout is the same as the infra repo's `e2e/`, and the cluster and cloud var
 | `.env.gcp` | `deploy:gke`, `test:gke` | `DEPLOY_WORKFLOW_FILE`, `GCP_PROJECT_ID`, `CLUSTER_NAME`, `GCP_CLUSTER_ZONE`, `GCP_SA_ID`, `GCP_SA_KEY_FILE`, `DOMAIN` |
 | `.env.aws` | `deploy:eks`, `uninstall:eks`, `test:eks` | `DEPLOY_WORKFLOW_FILE`, `AWS_CLUSTER_NAME`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `BUILD_IMAGES`, `DOMAIN` |
 | `.env.azure` | `deploy:aks`, `uninstall:aks`, `test:aks` | `DEPLOY_WORKFLOW_FILE`, `AZ_CLUSTER_NAME`, `AZ_SUBSCRIPTION_ID`, `AZ_TENANT_ID`, `AZ_CLIENT_ID`, `AZ_CLIENT_SECRET`, `AZ_RESOURCE_GROUP`, `BUILD_IMAGES`, `DOMAIN` |
-| `.env.do` | `deploy:do`, `test:do` | `DEPLOY_WORKFLOW_FILE`, `DO_CLUSTER_NAME`, `DO_TOKEN`, `DOMAIN` |
+| `.env.do` | `deploy:do`, `dns:remove:do`, `test:do` | `DEPLOY_WORKFLOW_FILE`, `DO_CLUSTER_NAME`, `DO_TOKEN`, `DNS_DO_TOKEN`, `DOMAIN` |
 
 How the files combine:
 
@@ -135,10 +139,10 @@ Set `INFRA_E2E_DIR` in `.env` to the infra repo's `e2e` folder (it's in `.env.ex
 
 - **Your values win:** a value you set in this repo is never replaced. The run logs where each value came from:
   ```
-  Infra repo: /home/piyush/.../concrete-detection-infra/e2e
-    GCP_PROJECT_ID = concrete-detection-8   <- infra .env.gcp
+  Infra repo: /home/piyush/.../concrete-detection-infra/e2e  (profile piyush: .env.piyush.*, output/piyush/)
+    GCP_PROJECT_ID = concrete-detection-8   <- infra .env.piyush.gcp
     CLUSTER_NAME: set in this repo's settings (infra value not used)
-    GCP_SA_KEY_FILE = .../output/empowerinnovate-sa-key.json.b64   <- infra output/ (admin account empowerinnovate-sa)
+    GCP_SA_KEY_FILE = .../output/piyush/crack-detection-deployer-ei-key.json.b64   <- infra output/piyush/ (service account crack-detection-deployer-ei)
   ```
 - **`INFRA_PROFILE`:** the `PROFILE` you used in the infra repo. It reads `.env.<profile>.<cloud>` and `output/<profile>/` there.
 - **GKE key:** the infra repo's single cluster service account (`GCP_SERVICE_ACCOUNT_ID`, e.g. `crack-detection-deployer`). Its roles (Kubernetes Engine Admin, Compute Admin, Service Account User, Storage Admin, DNS Administrator) cover the app deploy as well. With `GCP_NEW_KEY=true` there, every `npm run gcp:credentials` writes a fresh key, and this repo always reads the current one.
@@ -210,7 +214,7 @@ GKE gets the key in one of three ways, tried in this order:
    - **Key reuse:** on later runs, the saved key is reused as long as the *Keys* tab still shows it as active. Otherwise a new key is created, so keys don't pile up (an account can have at most 10). `GCP_NEW_KEY=1` forces a new key.
    - **If the account isn't listed:** the step falls back to `GCP_SA_KEY_FILE`.
 2. **`GCP_SA_KEY_FILE`:** the deploy uses that file as it is (`.json` or `.b64`), with no console step.
-3. **Infra link:** with `GCP_SA_KEY_FILE` empty and `INFRA_E2E_DIR` set, the key is the infra repo's cluster service account key (`output/<SA_ID>-key.json.b64`).
+3. **Infra link:** with `GCP_SA_KEY_FILE` empty and `INFRA_E2E_DIR` set, the key is the infra repo's cluster service account key (`output/<profile>/<GCP_SERVICE_ACCOUNT_ID>-key.json.b64`).
 
 If the console says key creation is disabled, the organization policy `iam.disableServiceAccountKeyCreation` is on for the project. Allow it, or use `GCP_SA_KEY_FILE`.
 
@@ -246,7 +250,7 @@ Settings that affect the app checks:
 **Deploy on the cluster the infra repo just created (any cloud):**
 ```bash
 # infra repo (e2e/): credentials + cluster
-npm run gcp:all          # GKE   (or: aws:all | azure:all | do:all)
+npm run gcp:all          # GKE   (or: aws:all | azure:all | digitalocean:all)
 
 # this folder: .env has INFRA_E2E_DIR; leave the cluster values in .env.<cloud> empty
 npm run deploy:gke       # (or: deploy:eks | deploy:aks | deploy:do)
@@ -266,6 +270,7 @@ npm run test:gke
 **Tear down:**
 ```bash
 npm run uninstall:eks    # EKS / AKS: remove the app (and its load balancer) first
+npm run dns:remove:do    # DigitalOcean with a domain: remove its A record first
 # then in the infra repo: npm run gcp:cluster:destroy | aws:cluster:destroy | azure:cluster:destroy | digitalocean:cluster:destroy
 ```
 
@@ -279,6 +284,8 @@ npm run uninstall:eks    # EKS / AKS: remove the app (and its load balancer) fir
 | `No account profile chosen` | `npm run use <profile>` (here or in the infra repo), or `PROFILE=<name> npm run ...`. |
 | `The infra repo has no profile ...` / `has no AWS cluster ...` / `No ...-credentials.json` | Run the infra command the message prints, with the same profile. |
 | `No key for <account> in .../output` (infra link) | Create the key in the infra repo first: `npm run gcp:credentials`. |
+| `GCP_SERVICE_ACCOUNT_ID is empty in .env.<profile>.gcp` | Set it in the infra repo's `.env.<profile>.gcp` (e.g. `crack-detection-deployer`) and run `npm run gcp:credentials` there. |
+| Infra values not picked up after the infra rename | Nothing to do here: the link reads the infra repo's full names (`GCP_…`, `AZURE_…`, `DIGITALOCEAN_…`, `.env.<profile>.digitalocean`, `digitalocean-credentials.json`) and still falls back to the old short ones. If the infra repo itself complains, run `npm run rename-to-full-names` there. |
 | `.env... sets DEPLOY` / `PROFILE` | Remove that line: the npm commands set it. |
 | `GitHub session expired or missing` | Run `npm run auth` and sign in. |
 | `Service account ... is not visible` | Check `GCP_SA_ID` / `GCP_PROJECT_ID`, and that your Google account can see the account. Or set `GCP_SA_KEY_FILE`. |

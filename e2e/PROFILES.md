@@ -49,7 +49,7 @@ Every deploy starts with a banner:
 **Taken from the infra repo's profile, never set here:** cluster name, project, zone or region,
 subscription and tenant, resource group, and every key, secret and token (GCP service account key, AWS
 access key, Azure service principal, DO token). They come from the infra repo's `.env.<profile>.<cloud>`
-and `output/<profile>/`, so a deploy can never mix two accounts.
+(`.env.<profile>.digitalocean` for DigitalOcean) and `output/<profile>/`, so a deploy can never mix two accounts.
 
 All of these files are gitignored: `.env.*` (except the `*.example` templates), `.auth/` and `.secrets/`.
 
@@ -106,6 +106,6 @@ DOMAIN= npm run deploy:aks      # one run without the profile's domain (<ip>.ssl
 | --- | --- |
 | `No account profile chosen` | `npm run use mahesh` (or `piyush`) |
 | `Profile "x" has no AWS cluster in the infra repo yet` | In the infra repo: `PROFILE=x npm run aws:all` |
-| `No aws-credentials.json in .../output/x` | In the infra repo: `PROFILE=x npm run aws:credentials` |
+| `No aws-credentials.json in .../output/x` | In the infra repo: `PROFILE=x npm run aws:credentials` (DigitalOcean: `digitalocean:credentials`, Azure: `azure:credentials`) |
 | Banner shows `.env.aws` instead of `.env.<profile>.aws` | The profile has no file for that cloud yet: `npm run profile:create <profile>` |
 | `Ignored (account values come from profile ...)` | An old shared `.env.<cloud>` still has account values; they are ignored. Safe to delete those lines, or the file |
