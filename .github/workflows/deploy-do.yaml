@@ -246,7 +246,7 @@ jobs:
       if: ${{ github.event.inputs.action != 'remove-dns-record' }}
       id: ingress-ip
       run: |
-        for i in {1..60}; do
+        for i in {1..120}; do   # a new DO load balancer takes a few minutes
           IP=$(kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
           if [[ -n "$IP" ]]; then
             echo "Retrieved Ingress IP: $IP"
@@ -261,13 +261,15 @@ jobs:
             exit 0
           fi
           n=$(kubectl get events -n ingress-nginx --field-selector involvedObject.name=ingress-nginx-controller,reason=SyncLoadBalancerFailed \
-                -o jsonpath='{range .items[*]}{.count}{"\n"}{end}' 2>/dev/null | awk '{n += ($1 ? $1 : 1)} END {print n+0}')
+                -o jsonpath='{range .items[*]}{.count}{"\t"}{.message}{"\n"}{end}' 2>/dev/null \
+                  | grep -viE 'being created|previous action|in progress|being provisioned|pending|try again|throttl|rate ?limit|too many requests' \
+                  | awk -F'\t' '{n += ($1 ? $1 : 1)} END {print n+0}')
           if (( ${n:-0} >= 3 )); then
-            echo "::error::DigitalOcean refused to create the load balancer ${n} times - stopping now (events below)."
+            echo "::error::DigitalOcean refused to create the load balancer ${n} times (not counting \"still being created\" messages) - stopping now (events below)."
             kubectl describe svc ingress-nginx-controller -n ingress-nginx | sed -n '/Events:/,$p' || true
             exit 1
           fi
-          echo "Waiting for LoadBalancer IP to be assigned... (attempt $i/60)"
+          echo "Waiting for LoadBalancer IP to be assigned... (attempt $i/120)"
           sleep 5
         done
         echo "::error::Failed to retrieve Ingress IP"

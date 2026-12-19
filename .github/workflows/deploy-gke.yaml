@@ -265,9 +265,11 @@ jobs:
               return 0
             fi
             n=$(kubectl get events -n ingress-nginx --field-selector involvedObject.name=ingress-nginx-controller,reason=SyncLoadBalancerFailed \
-                  -o jsonpath='{range .items[*]}{.count}{"\n"}{end}' 2>/dev/null | awk '{n += ($1 ? $1 : 1)} END {print n+0}')
+                  -o jsonpath='{range .items[*]}{.count}{"\t"}{.message}{"\n"}{end}' 2>/dev/null \
+                  | grep -viE 'being created|previous action|in progress|being provisioned|pending|try again|throttl|rate ?limit|too many requests' \
+                  | awk -F'\t' '{n += ($1 ? $1 : 1)} END {print n+0}')
             if (( ${n:-0} >= 3 )); then
-              echo "The cloud refused to create the load balancer ${n} times - stopping now instead of waiting longer."
+              echo "The cloud refused to create the load balancer ${n} times (not counting \"still being created\" messages) - stopping now instead of waiting longer."
               return 1
             fi
             if kubectl get pods -n ingress-nginx -l app.kubernetes.io/component=controller \
