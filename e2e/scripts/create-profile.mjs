@@ -1,5 +1,6 @@
 // npm run profile:create            - create the settings files of EVERY profile the infra repo has
-// npm run profile:create <name>     - create them for one profile
+// npm run profile:create <name>     - create them for one profile (all four clouds)
+// npm run profile:create <name> gcp [aws ...] - only those clouds (e.g. a GCP-only profile like staging)
 //
 // Same layout as the infra repo (see PROFILES.md):
 //   .env.<profile>           shared Helm settings (GitHub repo, image tag, TLS, ...)
@@ -43,14 +44,21 @@ const infra = rawInfra ? path.resolve(rawInfra.replace(/^~(?=$|\/)/, process.env
 const infraProfiles = {};
 if (infra && fs.existsSync(infra)) {
   for (const f of fs.readdirSync(infra)) {
-    const m = f.match(/^\.env\.([A-Za-z0-9_-]+)(?:\.(gcp|do|azure|aws))?$/);
-    if (!m || m[1] === 'example' || CLOUDS.includes(m[1])) continue;
+    const m = f.match(/^\.env\.([A-Za-z0-9_-]+)(?:\.(gcp|digitalocean|do|azure|aws))?$/);
+    if (!m || m[1] === 'example' || CLOUDS.includes(m[1]) || m[1] === 'digitalocean') continue;
     (infraProfiles[m[1]] ??= new Set());
     if (m[2]) infraProfiles[m[1]].add(m[2]);
   }
 }
 
 const wanted = (process.argv[2] ?? '').trim();
+const ALIASES = { digitalocean: 'do', gke: 'gcp', eks: 'aws', aks: 'azure' };
+const onlyClouds = process.argv.slice(3).map((c) => ALIASES[c.toLowerCase()] ?? c.toLowerCase());
+const badCloud = onlyClouds.find((c) => !CLOUDS.includes(c));
+if (badCloud) {
+  console.error(`"${badCloud}" is not a cloud. Use: gcp, aws, azure, do.`);
+  process.exit(1);
+}
 if (wanted && !/^[A-Za-z0-9_-]+$/.test(wanted)) {
   console.error(`"${wanted}": use only letters, digits, "-" and "_".`);
   process.exit(1);
@@ -88,7 +96,8 @@ function build(template, source, header) {
 
 let created = 0;
 for (const p of names) {
-  const clouds = CLOUDS; // every profile gets all four clouds (gcp, aws, azure, do)
+  // Every profile gets all four clouds, unless clouds were named on the command line.
+  const clouds = onlyClouds.length ? onlyClouds : CLOUDS;
   console.log(`\nProfile ${p}  (clouds: ${clouds.join(', ')})`);
 
   const sharedFile = path.join(root, `.env.${p}`);

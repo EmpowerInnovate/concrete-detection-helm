@@ -8,6 +8,7 @@ the cluster that the **same profile** created in the infra repo, with that profi
 | -------- | ------------------------------------ |
 | `piyush` | The older accounts (EmpowerInnovate) |
 | `mahesh` | The newer accounts (Mahesh Rajannan) |
+| `staging` | Separate staging accounts: GCP and DigitalOcean |
 
 ---
 
@@ -62,6 +63,7 @@ First create the profile, its credentials and its cluster in the **infra repo**.
 ```bash
 npm run profile:create          # every profile the infra repo has
 npm run profile:create mahesh   # or only one
+npm run profile:create staging gcp do   # only some clouds (staging: GCP and DigitalOcean)
 ```
 
 This writes `.env.<profile>` and one `.env.<profile>.<cloud>` per cloud the infra profile has, from
